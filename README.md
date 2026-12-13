@@ -200,19 +200,20 @@ Rerun the installer to publish code or configuration changes from the checkout.
 <details>
 <summary><b>Option C: with Docker</b></summary>
 
-`.env` is not copied into the image (it's listed in `.dockerignore`), so pass it at runtime, including `ADMIN_ID`:
+The image includes Tesseract with English language data and the provider benchmark CLI. Set `PICSOURCER_OCR=1` to enable local OCR. Pass the bot token, `ADMIN_ID`, and any provider credentials through your runtime `.env` file.
 
 ```bash
 docker build -t picsourcer .
 docker run -d --name picsourcer \
   --env-file .env \
+  -e DATA_DIR=/data \
   -v picsourcer-data:/data \
   --restart unless-stopped \
   picsourcer
 ```
 
 > [!WARNING]
-> `docker run --env-file` keeps quotes as part of the value, so leave values **unquoted** in the file you pass to Docker. Also leave `DATA_DIR` unset there (it defaults to `/data`, the mounted volume).
+> `docker run --env-file` keeps quotes as part of the value, so leave values **unquoted** in the file you pass to Docker.
 
 Keep `/data` mounted to retain channels, verified attributions, reviews, and logs across container replacements.
 

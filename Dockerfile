@@ -5,18 +5,19 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 WORKDIR /app
 
-# Only the CA certificates and fonts are needed now that reverse-image search is
-# handled by the Fluffle HTTP API (no more headless Chromium / Selenium).
-RUN apt-get update && apt-get install -y \
+# Tesseract uses English by default for local signature and watermark detection.
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     fonts-liberation \
     fonts-dejavu \
+    tesseract-ocr \
+    tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
 
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY attribution.py bot.py config.py image_search.py logger.py providers.py utils.py ./
+COPY attribution.py benchmark.py bot.py config.py image_search.py logger.py providers.py utils.py ./
 
 CMD ["python", "bot.py"]
