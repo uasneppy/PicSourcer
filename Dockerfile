@@ -17,6 +17,6 @@ COPY requirements.txt .
 
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY attribution.py bot.py config.py image_search.py logger.py providers.py utils.py ./
 
 CMD ["python", "bot.py"]

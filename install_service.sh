@@ -1,126 +1,86 @@
 #!/bin/bash
+set -euo pipefail
 
-# Check if running as root
-if [ "$EUID" -ne 0 ]; then 
-    echo "Please run as root (use sudo)"
+if [[ "$EUID" -ne 0 ]]; then
+    echo "Run this installer with sudo." >&2
     exit 1
 fi
 
-# Set variables
-SERVICE_NAME="telegram_bot"
-SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
-SERVICE_FILE="${SERVICE_NAME}.service"
-ENV_FILE="${SCRIPT_DIR}/.env"
+service=telegram_bot.service
+account=picsourcer
+source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+install_dir=/opt/picsourcer
+config_dir=/etc/picsourcer
+state_dir=/var/lib/picsourcer
+env_file="$source_dir/.env"
 
-# Check for required environment variables
-required_vars=(
-    "TELEGRAM_BOT_TOKEN"
-)
-
-# Check if .env file exists
-if [ ! -f "$ENV_FILE" ]; then
-    echo "❌ Error: .env file not found at $ENV_FILE"
-    echo "Please create .env file with required environment variables:"
-    printf '%s\n' "${required_vars[@]}" | sed 's/^/- /'
+if [[ ! -f "$env_file" ]]; then
+    echo "Create $env_file with TELEGRAM_BOT_TOKEN and ADMIN_ID first." >&2
     exit 1
 fi
 
-# Source .env file
-source "$ENV_FILE"
+# Validate a root-owned snapshot. The application receives this as a systemd
+# EnvironmentFile, never as shell input.
+install -d -m 0750 -o root -g root "$config_dir"
+pending_env="$(mktemp "$config_dir/.env.XXXXXXXX")"
+trap 'rm -f -- "$pending_env"' EXIT
+install -m 0600 -o root -g root "$env_file" "$pending_env"
+if ! id "$account" >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir "$state_dir" --shell /usr/sbin/nologin "$account"
+fi
 
-# Check for required environment variables
-missing_vars=()
-for var in "${required_vars[@]}"; do
-    if [ -z "${!var}" ]; then
-        missing_vars+=("$var")
-    fi
+if [[ "$(id -u "$account")" -eq 0 ]]; then
+    echo "The service account must be unprivileged." >&2
+    exit 1
+fi
+
+# Check the values using the same parser as the service, in an unprivileged
+# transient process. This does not start or change the installed bot.
+systemd-run --wait --pipe --quiet --collect \
+    --property="User=$account" --property="EnvironmentFile=$pending_env" \
+    --property=NoNewPrivileges=yes --property=ProtectHome=yes \
+    --property=ProtectSystem=strict --property=PrivateTmp=yes \
+    /usr/bin/python3 -I - <<'PY_VALIDATE'
+import os
+import re
+import sys
+
+token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+    sys.exit("Set TELEGRAM_BOT_TOKEN to the bot token in .env before installing.")
+
+try:
+    admin = int(os.environ.get("ADMIN_ID", ""), 10)
+except ValueError:
+    admin = 0
+if not 0 < admin < 2**52:
+    sys.exit("Set ADMIN_ID to your numeric Telegram user ID in .env before installing.")
+if sys.version_info < (3, 11):
+    sys.exit("The system Python must be at least 3.11 and provide the venv module.")
+PY_VALIDATE
+
+install -d -m 0755 -o root -g root "$install_dir" "$install_dir/releases"
+install -d -m 0700 -o "$account" -g "$(id -gn "$account")" "$state_dir"
+release="$(mktemp -d "$install_dir/releases/release.XXXXXXXX")"
+chmod 0755 "$release"
+for file in attribution.py bot.py config.py image_search.py logger.py providers.py requirements.txt utils.py; do
+    install -m 0644 -o root -g root "$source_dir/$file" "$release/$file"
 done
 
-if [ ${#missing_vars[@]} -ne 0 ]; then
-    echo "❌ Error: Missing required environment variables:"
-    printf '%s\n' "${missing_vars[@]}" | sed 's/^/- /'
-    exit 1
-fi
+# Only dependency setup needs to write to this version's virtual environment.
+install -d -m 0755 -o "$account" -g "$(id -gn "$account")" "$release/venv"
+runuser -u "$account" -- /usr/bin/python3 -I -m venv "$release/venv"
+runuser -u "$account" -- "$release/venv/bin/python" -I -m pip install \
+    --no-input --no-cache-dir -r "$release/requirements.txt"
+runuser -u "$account" -- "$release/venv/bin/python" -I -m pip check
 
-# Check if service already exists and stop it
-if systemctl is-active --quiet ${SERVICE_NAME}; then
-    echo "Service is already running. Stopping it first..."
-    systemctl stop ${SERVICE_NAME}
-fi
-
-if systemctl is-enabled --quiet ${SERVICE_NAME}; then
-    echo "Service is already enabled. Disabling it first..."
-    systemctl disable ${SERVICE_NAME}
-fi
-
-# Render the service file with this install's directory, then install it
-echo "Installing service file..."
-sed "s|__WORKDIR__|${SCRIPT_DIR}|g" "${SCRIPT_DIR}/${SERVICE_FILE}" \
-    > "/etc/systemd/system/${SERVICE_FILE}" || {
-    echo "Failed to install service file"
-    exit 1
-}
-
-# Set proper permissions
-chmod 644 /etc/systemd/system/${SERVICE_FILE} || {
-    echo "Failed to set service file permissions"
-    exit 1
-}
-
-# Create symlink to .env file if it doesn't exist
-if [ ! -f "/etc/default/${SERVICE_NAME}" ]; then
-    ln -s "$ENV_FILE" "/etc/default/${SERVICE_NAME}" || {
-        echo "Failed to create environment file symlink"
-        exit 1
-    }
-fi
-
-# Reload systemd
-echo "Reloading systemd..."
-systemctl daemon-reload || {
-    echo "Failed to reload systemd"
-    exit 1
-}
-
-# Enable service
-echo "Enabling service..."
-systemctl enable ${SERVICE_NAME} || {
-    echo "Failed to enable service"
-    exit 1
-}
-
-# Start service
-echo "Starting service..."
-systemctl start ${SERVICE_NAME} || {
-    echo "Failed to start service"
-    exit 1
-}
-
-# Wait for service to start
-echo "Waiting for service to start..."
-sleep 5
-
-# Check status
-echo "Checking service status..."
-if systemctl is-active --quiet ${SERVICE_NAME}; then
-    echo "✅ Installation successful! The bot service is now running."
-    echo
-    echo "Service Status:"
-    systemctl status ${SERVICE_NAME} --no-pager
-    echo
-    echo "Use these commands to manage the service:"
-    echo "  sudo systemctl start ${SERVICE_NAME}    # Start the bot"
-    echo "  sudo systemctl stop ${SERVICE_NAME}     # Stop the bot"
-    echo "  sudo systemctl restart ${SERVICE_NAME}  # Restart the bot"
-    echo "  sudo systemctl status ${SERVICE_NAME}   # Check bot status"
-    echo
-    echo "View logs with:"
-    echo "  sudo journalctl -u ${SERVICE_NAME} -f   # Follow logs"
-    echo "  sudo journalctl -u ${SERVICE_NAME} -n 50   # Last 50 lines"
-    exit 0
-else
-    echo "❌ Service installation failed or service is not running."
-    echo "Check the logs for more information:"
-    journalctl -u ${SERVICE_NAME} --no-pager -n 50
-    exit 1
-fi
+# Switch the service after validation and dependency installation succeed.
+# Keep the prior release available for rollback.
+ln -s "$release" "$release/current"
+mv -Tf "$release/current" "$install_dir/current"
+mv -Tf "$pending_env" "$config_dir/picsourcer.env"
+install -m 0644 -o root -g root "$source_dir/$service" "/etc/systemd/system/$service"
+systemctl daemon-reload
+systemctl enable "$service"
+systemctl restart "$service"
+systemctl status --no-pager "$service"

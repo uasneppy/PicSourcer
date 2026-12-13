@@ -1,8 +1,16 @@
-import signal
 import asyncio
-import time
+import hashlib
 import json
-import re
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from weakref import WeakValueDictionary
+
+from PIL import Image
+from telegram import MessageEntity, Update
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -10,129 +18,108 @@ from telegram.ext import (
     filters,
     ContextTypes,
 )
-from telegram import Update
 from config import (
+    ADMIN_ID,
+    DATA_DIR,
     TELEGRAM_BOT_TOKEN,
     is_monitored_channel,
     add_monitored_channel,
     remove_monitored_channel,
     get_monitored_channels,
+    write_json_atomic,
 )
+from attribution import AttributionPipeline, AttributionStore, Outcome, perceptual_hash, source_dict
 from image_search import ImageSearcher
-from utils import download_image
+from providers import Candidate, Providers, artist_names, safe_url
+from utils import ImageDownloadError, download_image
 from logger import logger
-import sys
-import os
 
-EDITED_POSTS_FILE = 'edited_posts.json'
+EDITED_POSTS_FILE = DATA_DIR / 'edited_posts.json'
 
 class SourceBot:
     def __init__(self):
         self.image_searcher = ImageSearcher()
+        self.providers = Providers()
+        self.attributions = AttributionStore()
+        self.search_pipeline = AttributionPipeline(self.image_searcher, self.providers, self.attributions)
+        self.retry_task = None
+        self.review_chat = os.getenv("PICSOURCER_REVIEW_CHAT_ID", "")
+        self.review_messages = {}
+        self.active_posts = set()
+        self.post_locks = WeakValueDictionary()
+        self.channel_revisions = {}
         self.application = None
         self.start_time = None
         self.is_paused = False
-        self.shutdown_event = asyncio.Event()
-        self.authenticated_users = set()  
-        self.BOT_PASSWORD = os.getenv("BOT_PASSWORD", "")
-        if not self.BOT_PASSWORD:
-            logger.warning("BOT_PASSWORD is not set: nobody can authenticate with /password")
         self.stopped_channels = set()
         self.edited_posts = self._load_edited_posts()  # Track posts that have been edited with source info
 
-        # Set up signal handlers
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, self._signal_handler)
-
-        logger.info("Bot initialized with enhanced service support")
+        logger.info("Bot initialized")
 
     def _load_edited_posts(self) -> set:
-        """Load the set of already-edited post IDs from disk."""
+        path = EDITED_POSTS_FILE
+        if not path.exists():
+            # Older foreground deployments stored this file in the working directory.
+            path = Path("edited_posts.json")
         try:
-            if os.path.exists(EDITED_POSTS_FILE):
-                with open(EDITED_POSTS_FILE, 'r') as f:
-                    data = json.load(f)
-                    if isinstance(data, list):
-                        logger.info(f"Loaded {len(data)} edited post IDs from disk")
-                        return set(data)
-        except Exception as e:
-            logger.error(f"Failed to load edited posts from disk: {e}")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return set(data)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError):
+            logger.exception("Could not load edited-post state")
         return set()
 
-    def _save_edited_posts(self) -> None:
-        """Persist the edited_posts set to disk so it survives restarts."""
+    def _mark_edited(self, post_id):
+        self.edited_posts.add(post_id)
         try:
-            with open(EDITED_POSTS_FILE, 'w') as f:
-                json.dump(list(self.edited_posts), f)
-        except Exception as e:
-            logger.error(f"Failed to save edited posts to disk: {e}")
+            write_json_atomic(EDITED_POSTS_FILE, sorted(self.edited_posts))
+        except OSError:
+            logger.exception("Could not persist edited post %s", post_id)
 
-    def _signal_handler(self, signum, frame):
-        """Handle system signals for clean shutdown"""
-        sig_name = signal.Signals(signum).name
-        logger.info(f"Received signal {sig_name} ({signum}), initiating graceful shutdown...")
-        self.shutdown_event.set()
+    def post_lock(self, post_id):
+        lock = self.post_locks.get(post_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self.post_locks[post_id] = lock
+        return lock
+
+    def can_update_post(self, post_id, revision):
+        channel_id = post_id.split(":", 1)[0]
+        return (post_id not in self.edited_posts and not self.is_paused
+                and channel_id not in self.stopped_channels and is_monitored_channel(channel_id)
+                and revision == self.channel_revisions.get(channel_id, 0))
+
+    @staticmethod
+    def attachment(message):
+        if message.photo:
+            return message.photo[-1]
+        document = message.document
+        if document and (document.mime_type or "").startswith("image/"):
+            return document
+        return None
 
     async def cleanup(self):
         """Cleanup resources before shutdown"""
         logger.info("Starting cleanup process...")
-        if self.application:
-            await self.application.stop()
+        if self.retry_task:
+            self.retry_task.cancel()
+            await asyncio.gather(self.retry_task, return_exceptions=True)
+        await self.providers.close()
         await self.image_searcher.cleanup()
+        self.attributions.db.close()
         logger.info("Cleanup completed")
 
-    def is_authenticated(self, user_id: int) -> bool:
-        """Check if a user is authenticated"""
-        return user_id in self.authenticated_users
-
-    async def check_auth(self, update: Update) -> bool:
-        """Check authentication and send message if not authenticated"""
-        if not self.is_authenticated(update.effective_user.id):
-            await update.message.reply_text(
-                "You need to authenticate first!\n"
-                "Use /password <password> to gain access to bot features."
-            )
-            return False
-        return True
-
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle the /start command"""
         await update.message.reply_text(
-            "Hello! I'm a bot that finds sources for images posted in channels.\n\n"
-            "⚠️ Please authenticate first using:\n"
-            "/password <password>\n\n"
-            "After authentication, you can:\n"
-            "1. Use /add_channel to start monitoring channels\n"
-            "2. Use /delete_channel to remove channels from monitoring\n"
-            "3. Use /pause to temporarily stop processing\n"
-            "4. Use /list_channels to see monitored channels\n"
-            "5. Use /stop <channel_id> to stop updates for a specific channel\n"
-            "6. Use /resume <channel_id> to resume updates for a specific channel\n\n"
-            "Sources are found automatically via the Fluffle reverse-image search."
+            "PicSourcer finds artist sources for images posted in your channels.\n"
+            "Use /add_channel to add a channel, /list_channels to see monitored channels, "
+            "or /help for all commands."
         )
-
-    async def handle_password(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle password authentication"""
-        if not context.args:
-            await update.message.reply_text("Usage: /password <your_password>")
-            return
-
-        provided_password = context.args[0]
-        user_id = update.effective_user.id
-
-        if self.BOT_PASSWORD and provided_password == self.BOT_PASSWORD:
-            self.authenticated_users.add(user_id)
-            await update.message.reply_text("Authentication successful! You can now use all bot features.")
-            logger.info(f"User {user_id} successfully authenticated")
-        else:
-            await update.message.reply_text("Invalid password. Please try again.")
-            logger.warning(f"Failed password attempt from user {user_id}")
 
     async def add_channel(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle the /add_channel command"""
-        if not await self.check_auth(update):
-            return
-
         if not context.args:
             await update.message.reply_text(
                 "Please provide the channel ID.\n"
@@ -169,6 +156,9 @@ class SourceBot:
             )
             logger.info(f"Added channel {channel_id} to monitoring list")
 
+        except OSError:
+            logger.exception("Could not save channel %s", channel_id)
+            await update.message.reply_text("Could not save the channel. Monitoring was not changed.")
         except Exception as e:
             if "chat not found" in str(e).lower():
                 await update.message.reply_text(
@@ -188,8 +178,6 @@ class SourceBot:
 
     async def list_channels(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle the /list_channels command"""
-        if not await self.check_auth(update):
-            return
         channels = get_monitored_channels()
         if not channels:
             await update.message.reply_text("No channels are currently being monitored.")
@@ -212,45 +200,19 @@ class SourceBot:
 
     async def handle_channel_post(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle new channel posts"""
+        active_post = None
         try:
             if self.is_paused:
                 logger.debug("Skipping post processing - bot is paused")
                 return
 
-            # Handle regular, edited, and scheduled posts
-            message = None
-            is_edited_post = False
-            post_type = "unknown"
-            if hasattr(update, 'edited_channel_post') and update.edited_channel_post:
-                message = update.edited_channel_post
-                post_type = "edited"
-                is_edited_post = True
-            elif hasattr(update, 'channel_post') and update.channel_post:
-                message = update.channel_post
-                post_type = "regular"
-
+            message = update.channel_post
             if not message:
-                logger.debug("No message found")
                 return
 
             channel_id = str(message.chat_id)
             if channel_id in self.stopped_channels:
-                logger.debug(f"Skipping post processing - channel {channel_id} is stopped")
                 return
-
-            # Check if it's a scheduled post and handle accordingly
-            is_scheduled = getattr(message, 'forward_date', None) is not None or getattr(message, 'has_scheduled_date', False)
-            logger.debug(f"Processing {post_type} channel post (scheduled: {is_scheduled})")
-
-            # We'll use the original message data rather than trying to get_messages
-            # The python-telegram-bot library doesn't have get_messages method
-            try:
-                # Check if we can access this chat
-                chat = await context.bot.get_chat(channel_id)
-                logger.debug(f"Verified access to channel {channel_id}")
-            except Exception as e:
-                logger.error(f"Failed to access channel {channel_id}: {str(e)}")
-                # Continue with the process even if we can't get fresh chat data
 
             if self.start_time and message.date and message.date.timestamp() < self.start_time:
                 logger.debug(f"Skipping old message from before bot start: {message.message_id}")
@@ -260,177 +222,294 @@ class SourceBot:
                 logger.debug(f"Channel {channel_id} is not in monitored list")
                 return
 
-            # Get photo from the message
-            photo = None
-            if message.photo:
-                photo = message.photo[-1]
-                logger.debug("Found photo in regular message")
-            elif hasattr(message, 'photo') and message.photo:
-                photo = message.photo[-1]
-                logger.debug("Found photo in scheduled message")
-
-            if not photo:
-                logger.debug("Post does not contain a photo")
-                return
-                
-            # Create a unique identifier for this post
             post_id = f"{channel_id}:{message.message_id}"
-            
-            # Check if we've already edited this post
-            if post_id in self.edited_posts:
-                logger.info(f"Skipping already edited post {message.message_id} in channel {channel_id}")
+            if post_id in self.edited_posts or post_id in self.active_posts:
                 return
-                
-            # If this is an edited post that we didn't edit, skip it (respect manual edits)
-            if is_edited_post and post_id not in self.edited_posts:
-                logger.info(f"Skipping manually edited post {message.message_id} in channel {channel_id}")
-                # Add to edited posts set to prevent future edit attempts, and persist
-                self.edited_posts.add(post_id)
-                self._save_edited_posts()
+            self.active_posts.add(post_id)
+            active_post = post_id
+
+            attachment = self.attachment(message)
+            if attachment is None:
                 return
+            revision = self.channel_revisions.get(channel_id, 0)
 
-            original_caption = message.caption or ""
-
-            if len(original_caption) > 1000:  
-                logger.warning(f"Caption too long in channel {channel_id}, truncating")
-                original_caption = original_caption[:997] + "..."
-
-            logger.info(f"Processing new image post in channel {channel_id}")
-
-            try:
-                bot_member = await context.bot.get_chat_member(
-                    chat_id=channel_id,
-                    user_id=context.bot.id
-                )
-                logger.debug(f"Bot permissions in channel: {bot_member.status}, can_edit_messages: {bot_member.can_edit_messages}")
-
-                if not bot_member.can_edit_messages:
-                    logger.error(f"Bot lacks edit permissions in channel {channel_id}")
-                    return
-
-            except Exception as e:
-                logger.error(f"Failed to check bot permissions: {str(e)}")
+            if not await self.has_edit_permission(context.bot, channel_id):
+                return
+            if not self.can_update_post(post_id, revision):
                 return
 
-            image_data = await download_image(photo.file_id, context.bot)
-            if not image_data:
-                logger.error(f"Failed to download image from channel {channel_id}")
-                return
-
-            logger.debug(f"Searching Fluffle for source of image from channel {channel_id}")
-            source = await self.image_searcher.search_image(context.bot, image_data)
-
-            try:
-                # Initialize variables to avoid undefined references in error handling
-                new_caption = ""
-                
-                if source:
-                    escaped_url = source['source_url']
-                    author_nickname = source.get('author_nickname', '')
-                    
-                    # Create link text with author nickname if available
-                    if author_nickname == "BLUESKY_GENERIC_ATTRIBUTION":
-                        # Special handling for Bluesky with generic attribution
-                        link_text = "*Автор на Bluesky 💎*"
-                    elif author_nickname:
-                        # Escape any special characters in the nickname for MarkdownV2 format
-                        escaped_nickname = self.escape_markdown_v2(author_nickname)
-                        link_text = f"*by {escaped_nickname}*"
-                    else:
-                        # Fall back to platform name so the link still reads naturally
-                        # (e.g. "on e621" / "on Fur Affinity") instead of the generic "by artist".
-                        # Fluffle already gives us the platform name in the result.
-                        platform = source.get('source_name') or 'Source'
-                        escaped_platform = self.escape_markdown_v2(platform)
-                        link_text = f"*on {escaped_platform}*"
-
-                    # Log original caption with any existing links
-                    logger.debug(f"Original caption before escaping: {original_caption}")
-
-                    # Properly escape original caption while preserving existing links
-                    escaped_caption = self.escape_markdown_v2_preserve_links(original_caption)
-                    logger.debug(f"Escaped caption with preserved links: {escaped_caption}")
-
-                    # Build new caption
-                    if escaped_caption:
-                        new_caption = f"{escaped_caption}\n\n[{link_text}]({escaped_url})"
-                    else:
-                        new_caption = f"[{link_text}]({escaped_url})"
-
-                    logger.debug(f"Final caption with source attribution: {new_caption}")
-
-                    # Race-condition guard: if the post was manually edited while we were
-                    # doing the (slow) image search, the edit handler already added it to
-                    # edited_posts and returned.  We must not overwrite the user's changes.
-                    if post_id in self.edited_posts:
-                        logger.info(f"Post {message.message_id} was manually edited during processing, skipping source update")
+            self.attributions.record_post(post_id, attachment.file_id, attachment.file_unique_id)
+            candidate = self.attributions.known(unique_id=attachment.file_unique_id)
+            outcome = Outcome(candidate, [], {}, [])
+            if candidate is None:
+                try:
+                    image = await download_image(attachment.file_id, context.bot)
+                except ImageDownloadError as error:
+                    logger.warning("Download failed for %s (%s)", post_id, error)
+                    if not error.retryable:
+                        return
+                    outcome = Outcome(None, [], {"Telegram": str(error)}, [])
+                else:
+                    outcome = await self.search_pipeline.search(image, attachment.file_unique_id)
+                    self.log_search(post_id, outcome)
+                    if outcome.failures.get("image") == "invalid_image":
                         return
 
-                    await context.bot.edit_message_caption(
-                        chat_id=message.chat_id,
-                        message_id=message.message_id,
-                        caption=new_caption,
-                        parse_mode='MarkdownV2'
-                    )
-                    # Add to edited posts set to prevent re-editing, and persist to disk
-                    self.edited_posts.add(post_id)
-                    self._save_edited_posts()
-                    logger.info(f"Successfully updated post {message.message_id} in channel {channel_id}")
-                else:
-                    logger.info(f"No source found for message {message.message_id} in channel {channel_id}, leaving post unedited")
+            async with self.post_lock(post_id):
+                if not self.can_update_post(post_id, revision):
+                    return
+                approved = self.attributions.known(unique_id=attachment.file_unique_id)
+                candidate = approved or outcome.source
+                if candidate and await self.apply_source(message, context.bot, source_dict(candidate),
+                                                         post_id, revision) == "updated":
+                    return
+                if not self.can_update_post(post_id, revision):
+                    return
+                if len(self.review_messages) >= 1000:
+                    self.review_messages.pop(next(iter(self.review_messages)))
+                self.review_messages[post_id] = message
+                if candidate:
+                    outcome.source = candidate
+                notify = self.attributions.queue(post_id, attachment.file_id,
+                                                 attachment.file_unique_id, outcome)
+            if notify:
+                await self.notify_review(context.bot, post_id)
 
-            except Exception as e:
-                error_message = str(e).lower()
-                if "not enough rights" in error_message:
-                    logger.error(f"Bot lacks edit permissions in channel {channel_id}")
-                elif "message is not modified" in error_message:
-                    logger.info(f"Caption already contains the correct source in channel {channel_id}")
-                    # Add to edited posts set to prevent future re-edit attempts
-                    self.edited_posts.add(post_id)
-                    self._save_edited_posts()
-                elif "message to edit not found" in error_message:
-                    logger.error(f"Message {message.message_id} not found in channel {channel_id}")
-                else:
-                    logger.error(f"Failed to edit message in channel {channel_id}: {str(e)}")
-                    if 'new_caption' in locals():
-                        logger.debug(f"Failed caption content: {new_caption}")
-                    else:
-                        logger.debug("No caption content available")
+        except Exception:
+            logger.exception("Error handling channel post")
+        finally:
+            if active_post:
+                self.active_posts.discard(active_post)
 
-        except Exception as e:
-            logger.error(f"Error handling channel post: {str(e)}", exc_info=True)
+    @staticmethod
+    async def has_edit_permission(bot, channel_id):
+        try:
+            member = await bot.get_chat_member(chat_id=channel_id, user_id=bot.id)
+            return bool(getattr(member, "can_edit_messages", False))
+        except Exception as error:
+            logger.warning("Could not check bot permissions in %s (%s)", channel_id, type(error).__name__)
+            return False
 
-    def escape_markdown_v2_preserve_links(self, text: str) -> str:
-        """Escape special characters for MarkdownV2 format while preserving links"""
-        if not text:
-            return ""
+    async def apply_source(self, message, bot, source, post_id, revision):
+        """Apply one serialized caption change while the caller holds the post lock."""
+        author = source.get("author_nickname")
+        if author == "BLUESKY_GENERIC_ATTRIBUTION":
+            credit = "Автор на Bluesky 💎"
+        elif author:
+            credit = f"by {author}"
+        else:
+            credit = f"on {source.get('source_name') or 'Source'}"
 
-        # First, temporarily replace markdown links with placeholders
-        links = []
-        pattern = r'\[(.*?)\]\((.*?)\)'
+        original = message.caption or ""
+        prefix = original + "\n\n" if original else ""
+        caption = prefix + credit
+        # Telegram entity offsets are measured in UTF-16 code units.
+        offset = len(prefix.encode("utf-16-le")) // 2
+        length = len(credit.encode("utf-16-le")) // 2
+        if len(caption) > 1024:
+            logger.info("No room to append attribution to %s", post_id)
+            return "too_long"
+        entities = [
+            *(message.caption_entities or ()),
+            MessageEntity(MessageEntity.BOLD, offset, length),
+            MessageEntity(MessageEntity.TEXT_LINK, offset, length, url=source["source_url"]),
+        ]
 
-        def replace_link(match):
-            links.append(match.group(0))
-            return f"LINK_PLACEHOLDER_{len(links)-1}_"
+        # An edit observed before submission invalidates this caption. Telegram has
+        # no conditional edit endpoint for changes that arrive in flight.
+        if not self.can_update_post(post_id, revision):
+            return "blocked"
 
-        text_with_placeholders = re.sub(pattern, replace_link, text)
+        try:
+            await bot.edit_message_caption(
+                chat_id=message.chat_id, message_id=message.message_id,
+                caption=caption, caption_entities=entities,
+                show_caption_above_media=getattr(message, "show_caption_above_media", None),
+            )
+        except BadRequest as error:
+            if "message is not modified" not in str(error).lower():
+                logger.warning("Telegram rejected caption update for %s", post_id)
+                return "failed"
+        except Exception as error:
+            logger.warning("Caption update failed for %s (%s)", post_id, type(error).__name__)
+            return "failed"
 
-        # Escape special characters
-        special_chars = ['_', '*', '[', ']', '(', ')', '~', '`', '>', '#', '+', '-', '=', '|', '{', '}', '.', '!']
-        escaped_text = text_with_placeholders
-        for char in special_chars:
-            escaped_text = escaped_text.replace(char, f'\\{char}')
+        self._mark_edited(post_id)
+        self.attributions.remove(post_id)
+        self.review_messages.pop(post_id, None)
+        logger.info("Updated attribution for %s", post_id)
+        return "updated"
 
-        # Restore links
-        for i, link in enumerate(links):
-            escaped_text = escaped_text.replace(f"LINK_PLACEHOLDER_{i}_", link)
+    async def remember_manual_edit(self, update, context):
+        message = update.edited_channel_post
+        channel_id = str(message.chat_id)
+        if not is_monitored_channel(channel_id):
+            return
+        post_id = f"{channel_id}:{message.message_id}"
+        # Record the observed revision immediately, including during a pending API call.
+        self.edited_posts.add(post_id)
+        self.attributions.refresh_post_image(post_id, self.attachment(message))
+        self.attributions.remove(post_id)
+        self.review_messages.pop(post_id, None)
+        self._mark_edited(post_id)
 
-        return escaped_text
+    @staticmethod
+    def log_search(post_id, outcome):
+        for provider, reason in outcome.failures.items():
+            logger.warning("%s search failed for %s (%s)", provider, post_id, reason)
+        if outcome.source is None:
+            logger.info("No verified source for %s (%s candidates)", post_id, len(outcome.candidates))
+
+    async def notify_review(self, bot, post_id):
+        if ADMIN_ID is None or self.review_chat != str(ADMIN_ID):
+            return
+        try:
+            await bot.send_message(ADMIN_ID,
+                                   f"PicSourcer review available. Use /review_source {post_id}")
+        except Exception as error:
+            logger.warning("Could not notify the review chat (%s)", type(error).__name__)
+
+    async def review_source(self, update, context):
+        post_id = context.args[0] if context.args else ""
+        if not post_id:
+            posts = self.attributions.db.execute(
+                "SELECT post_id FROM jobs WHERE evidence IS NOT NULL ORDER BY created DESC LIMIT 20"
+            ).fetchall()
+            listing = "\n".join(row["post_id"] for row in posts)
+            await update.message.reply_text(listing or "No pending source reviews.")
+            return
+        job = self.attributions.review(post_id)
+        record = self.attributions.post_image(post_id)
+        if not job and not record:
+            await update.message.reply_text("No pending evidence or known image for that post.")
+            return
+        lines = [post_id]
+        if record:
+            lines.append(f"Image ID: {record['unique_id']}")
+        if not job:
+            await update.message.reply_text("\n".join(lines))
+            return
+        evidence = json.loads(job["evidence"])
+        if evidence["source"]:
+            lines.append("Suggested source: " + evidence["source"]["url"])
+        for candidate in evidence["candidates"][:12]:
+            lines.append(f"{candidate['provider']} ({candidate['match']}): {candidate['url']}"
+                         f" | {', '.join(candidate['artists']) or 'artist unknown'}")
+        lines.extend(evidence["leads"][:5])
+        await update.message.reply_text("\n".join(lines)[:3800], disable_web_page_preview=True)
+
+    async def verify_source(self, update, context):
+        if len(context.args) < 4 or not safe_url(context.args[2]):
+            await update.message.reply_text("Usage: /verify_source POST_ID IMAGE_ID HTTPS_URL Artist Name")
+            return
+        post_id, unique_id, url = context.args[:3]
+        names = artist_names([" ".join(context.args[3:])])
+        channel_id = post_id.split(":", 1)[0]
+        async with self.post_lock(post_id):
+            revision = self.channel_revisions.get(channel_id, 0)
+            record = self.attributions.post_image(post_id)
+            if not record or not names or not is_monitored_channel(channel_id):
+                await update.message.reply_text("A known image in a monitored channel and an artist name are required.")
+                return
+            if record["unique_id"] != unique_id:
+                await update.message.reply_text("The image ID changed. Use /review_source for the current image ID.")
+                return
+            try:
+                image = await download_image(record["file_id"], context.bot)
+                fingerprint = await asyncio.to_thread(perceptual_hash, image)
+            except (ImageDownloadError, OSError, ValueError, Image.DecompressionBombError):
+                await update.message.reply_text("The post image could not be downloaded or fingerprinted.")
+                return
+            current = self.attributions.post_image(post_id)
+            if (current is None or current["unique_id"] != unique_id
+                    or revision != self.channel_revisions.get(channel_id, 0)):
+                await update.message.reply_text("The image or channel changed while you were verifying it.")
+                return
+
+            candidate = Candidate("admin", url, "Source", "exact", names, "verified_original")
+            self.attributions.remember(hashlib.sha256(image).hexdigest(), fingerprint, candidate, unique_id)
+            job = self.attributions.job(post_id)
+            if job:
+                # Persist the admin's choice before any network request. Future retries
+                # must never replace it with their previously computed outcome.
+                self.attributions.save_review(job, Outcome(candidate, [], {}, []))
+            message = self.review_messages.get(post_id)
+            result = "blocked"
+            if (message and self.can_update_post(post_id, revision)
+                    and await self.has_edit_permission(context.bot, channel_id)):
+                result = await self.apply_source(message, context.bot, source_dict(candidate), post_id, revision)
+
+        if result == "updated":
+            reply = "Verified source saved and caption updated."
+        elif result == "too_long":
+            reply = "Verified source saved. The original caption has no room for the credit."
+        elif self.attributions.review(post_id):
+            reply = "Verified source saved. Caption update is still pending."
+        else:
+            reply = "Verified source saved for this image. The caption was left as it was."
+        await update.message.reply_text(reply)
+
+    async def register_artist(self, update, context):
+        parts = " ".join(context.args).split("|")
+        if len(parts) != 3:
+            await update.message.reply_text("Usage: /artist_account Artist Name | Alias | HTTPS_ACCOUNT_URL")
+            return
+        name, alias, account = (part.strip() for part in parts)
+        if not name or not alias or not safe_url(account):
+            await update.message.reply_text("Provide a name, alias and a valid HTTPS account URL.")
+            return
+        self.attributions.register_artist(name, alias, account)
+        await update.message.reply_text("Artist account saved.")
+
+    async def retry_pending(self, application):
+        while True:
+            eligible = [] if self.is_paused else [
+                channel for channel in get_monitored_channels() if channel not in self.stopped_channels
+            ]
+            for job in self.attributions.due_jobs(eligible):
+                await self.retry_job(application.bot, job)
+            await asyncio.sleep(60)
+
+    async def retry_job(self, bot, job):
+        post_id = job["post_id"]
+        channel_id = post_id.split(":", 1)[0]
+        revision = self.channel_revisions.get(channel_id, 0)
+        if (not self.can_update_post(post_id, revision) or post_id in self.active_posts
+                or self.attributions.job(post_id) != job):
+            return
+        retryable = True
+        try:
+            image = await download_image(job["file_id"], bot)
+            outcome = await self.search_pipeline.search(image, job["unique_id"])
+            retryable = outcome.failures.get("image") != "invalid_image"
+        except ImageDownloadError as error:
+            outcome = Outcome(None, [], {"Telegram": str(error)}, [])
+            retryable = error.retryable
+        except Exception:
+            logger.exception("Retry failed for %s", post_id)
+            outcome = Outcome(None, [], {"retry": "failed"}, [])
+        self.log_search(post_id, outcome)
+
+        async with self.post_lock(post_id):
+            current = self.attributions.job(post_id)
+            if current != job or not self.can_update_post(post_id, revision):
+                return
+            retained = self.review_messages.get(post_id)
+            if outcome.source and retained and await self.has_edit_permission(bot, channel_id):
+                result = await self.apply_source(retained, bot, source_dict(outcome.source), post_id, revision)
+                if result == "updated":
+                    return
+            if not self.can_update_post(post_id, revision):
+                return
+            notify = self.attributions.finish_attempt(job, outcome, retryable=retryable)
+        if notify:
+            await self.notify_review(bot, post_id)
+
+    async def start_retries(self, application):
+        self.retry_task = asyncio.create_task(self.retry_pending(application))
 
     async def pause_bot(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle the /pause command to toggle bot's processing state"""
-        if not await self.check_auth(update):
-            return
         self.is_paused = not self.is_paused
         status = "paused" if self.is_paused else "resumed"
         await update.message.reply_text(f"Bot has been {status}. {'No new posts will be processed.' if self.is_paused else 'Now processing new posts.'}")
@@ -438,9 +517,6 @@ class SourceBot:
 
     async def stop_channel(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle the /stop command to disable updates for a specific channel"""
-        if not await self.check_auth(update):
-            return
-
         if not context.args:
             await update.message.reply_text(
                 "Please provide the channel ID.\n"
@@ -472,9 +548,6 @@ class SourceBot:
 
     async def resume_channel(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle the /resume command to re-enable updates for a specific channel"""
-        if not await self.check_auth(update):
-            return
-
         if not context.args:
             await update.message.reply_text(
                 "Please provide the channel ID.\n"
@@ -499,9 +572,6 @@ class SourceBot:
 
     async def delete_channel(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle the /delete_channel command"""
-        if not await self.check_auth(update):
-            return
-
         if not context.args:
             await update.message.reply_text(
                 "Please provide the channel ID.\n"
@@ -523,7 +593,19 @@ class SourceBot:
             )
             return
 
-        remove_monitored_channel(channel_id)
+        try:
+            remove_monitored_channel(channel_id)
+        except OSError:
+            logger.exception("Could not save removal of channel %s", channel_id)
+            await update.message.reply_text("Could not save the removal. Monitoring was not changed.")
+            return
+
+        self.stopped_channels.discard(channel_id)
+        self.channel_revisions[channel_id] = self.channel_revisions.get(channel_id, 0) + 1
+        self.attributions.clear_channel_posts(channel_id)
+        for post_id in list(self.review_messages):
+            if post_id.startswith(f"{channel_id}:"):
+                self.review_messages.pop(post_id)
         await update.message.reply_text(
             f"Channel {channel_id} has been removed from the monitoring list.\n"
             "The bot will no longer process posts from this channel."
@@ -531,68 +613,18 @@ class SourceBot:
         logger.info(f"Removed channel {channel_id} from monitoring list")
 
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle the /help command"""
-        if not await self.check_auth(update):
-            return
-
-        help_text = """
-        🤖 *Source Bot Help*
-
-        *Getting Started*
-        1. Add bot to your channel as admin
-        2. Get channel ID from @userinfobot (should start with -100)
-        3. Authenticate with the password below
-
-        *Authentication*
-        • `/password <password>` - Bot access authentication
-
-        *Channel Management*
-        • `/add_channel <channel_id>` - Start monitoring channel
-        • `/delete_channel <channel_id>` - Remove channel
-        • `/list_channels` - Show all monitored channels
-        • `/stop <channel_id>` - Pause specific channel
-        • `/resume <channel_id>` - Resume specific channel
-
-        *Bot Control*
-        • `/start` - Initialize bot
-        • `/pause` - Toggle all updates on/off
-        • `/help` - Show this help
-
-        *Automatic Features*
-        • Image Detection: Monitors new posts with images
-        • Source Finding: Fluffle reverse-image search
-        • Caption Edit: Adds source links automatically
-        • Rate Limiting: Prevents API overload
-
-        *Supported Platforms*
-        • e621
-        • Fur Affinity
-        • Weasyl
-        • Inkbunny
-        • Furry Network
-        • DeviantArt
-        • Twitter (X)
-        • Bluesky
-
-        *Requirements*
-        • Bot must be channel admin
-        • Edit messages permission required
-        • Channel ID must start with -100
-        • Password authentication
-
-        *Channel Status Icons*
-        • 🟢 Active: Processing images
-        • 🔴 Stopped: Updates paused
-
-        *Tips*
-        • Use /list_channels to monitor status
-        • Ensure proper admin permissions
-        • Source links appear below captions
-
-        Need help? Contact bot administrator.
-        """
-        await update.message.reply_text(help_text, parse_mode='MarkdownV2')
-        logger.debug("Sent help message to user")
+        await update.message.reply_text(
+            "PicSourcer commands\n\n"
+            "/add_channel <channel_id> — monitor a channel\n"
+            "/delete_channel <channel_id> — remove a channel\n"
+            "/list_channels — list monitored channels\n"
+            "/stop <channel_id> — pause a channel\n"
+            "/resume <channel_id> — resume a channel\n"
+            "/pause — toggle processing for all channels\n"
+            "/review_source [post_id] — show pending attribution reviews\n"
+            "/verify_source <post_id> <image_id> <url> <artist> — save a verified attribution\n"
+            "/artist_account <name> | <alias> | <url> — register a verified artist account"
+        )
 
     async def error_handler(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle errors in the telegram-python-bot library"""
@@ -607,54 +639,72 @@ class SourceBot:
             escaped_text = escaped_text.replace(char, f'\\{char}')
         return escaped_text
 
+    def register_admin_commands(self, application):
+        if ADMIN_ID is None:
+            logger.warning("Set ADMIN_ID to a valid Telegram user ID to enable private commands")
+            return
+
+        admin_dm = filters.ChatType.PRIVATE & filters.User(user_id=ADMIN_ID) & filters.UpdateType.MESSAGE
+        commands = {
+            "start": self.start,
+            "help": self.help_command,
+            "add_channel": self.add_channel,
+            "delete_channel": self.delete_channel,
+            "list_channels": self.list_channels,
+            "pause": self.pause_bot,
+            "stop": self.stop_channel,
+            "resume": self.resume_channel,
+            "review_source": self.review_source,
+            "verify_source": self.verify_source,
+            "artist_account": self.register_artist,
+        }
+        for command, callback in commands.items():
+            application.add_handler(CommandHandler(command, callback, filters=admin_dm))
+
     def run(self):
         """Run the bot with service support"""
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
         try:
-            self.application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+            self.application = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(self.start_retries).build()
             self.start_time = time.time()
             logger.info(f"Bot starting at timestamp: {self.start_time}")
 
-            self.application.add_handler(CommandHandler("start", self.start))
-            self.application.add_handler(CommandHandler("password", self.handle_password))
-            self.application.add_handler(CommandHandler("add_channel", self.add_channel))
-            self.application.add_handler(CommandHandler("delete_channel", self.delete_channel))
-            self.application.add_handler(CommandHandler("list_channels", self.list_channels))
-            self.application.add_handler(CommandHandler("pause", self.pause_bot))
-            self.application.add_handler(CommandHandler("stop", self.stop_channel))
-            self.application.add_handler(CommandHandler("resume", self.resume_channel))
-            self.application.add_handler(CommandHandler("help", self.help_command))
+            self.register_admin_commands(self.application)
             self.application.add_handler(MessageHandler(
-                (filters.ChatType.CHANNEL & filters.PHOTO) |
-                (filters.ChatType.CHANNEL & filters.UpdateType.EDITED_CHANNEL_POST),
-                self.handle_channel_post
+                filters.ChatType.CHANNEL & filters.UpdateType.EDITED_CHANNEL_POST,
+                self.remember_manual_edit,
+            ))
+            self.application.add_handler(MessageHandler(
+                filters.ChatType.CHANNEL & filters.UpdateType.CHANNEL_POST &
+                (filters.PHOTO | filters.Document.IMAGE),
+                self.handle_channel_post, block=False,
             ))
 
             self.application.add_error_handler(self.error_handler)
 
-            asyncio.get_event_loop().run_until_complete(self.image_searcher.start())
+            loop.run_until_complete(self.image_searcher.start())
             logger.info("Image searcher (Fluffle) initialized")
-
-            pid = os.getpid()
-            with open('/tmp/telegram_bot.pid', 'w') as f:
-                f.write(str(pid))
-            logger.info(f"Bot running with PID: {pid}")
 
             self.application.run_polling(
                 allowed_updates=Update.ALL_TYPES,
-                stop_signals=None  
+                stop_signals=(signal.SIGINT, signal.SIGTERM),
+                close_loop=False,
             )
 
         except Exception as e:
             logger.error(f"Critical error: {str(e)}", exc_info=True)
             sys.exit(1)
         finally:
-            asyncio.get_event_loop().run_until_complete(self.cleanup())
             try:
-                os.remove('/tmp/telegram_bot.pid')
-            except:
-                pass
+                loop.run_until_complete(self.cleanup())
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.run_until_complete(loop.shutdown_default_executor())
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
             logger.info("Bot shutdown complete")
 
+
 if __name__ == "__main__":
-    bot = SourceBot()
-    bot.run()
+    SourceBot().run()

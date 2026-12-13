@@ -1,60 +1,50 @@
-import os
-import io
+import asyncio
+
 import aiohttp
-from typing import Optional
-from PIL import Image
-from logger import logger
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
+
 from config import MAX_FILE_SIZE
 
-async def download_image(file_id: str, bot) -> Optional[bytes]:
-    """
-    Download and process image from Telegram servers
-    Returns image data optimized for photo sending
-    """
+
+class ImageDownloadError(Exception):
+    def __init__(self, reason: str, *, retryable: bool = False):
+        super().__init__(reason)
+        self.retryable = retryable
+
+
+async def download_image(file_id: str, bot) -> bytes:
+    """Download the original image within the configured size limit."""
     try:
         file = await bot.get_file(file_id)
+        if file.file_size is not None and file.file_size > MAX_FILE_SIZE:
+            raise ImageDownloadError("image exceeds maximum allowed size")
 
-        if file.file_size > MAX_FILE_SIZE:
-            logger.warning(f"File size {file.file_size} exceeds maximum allowed size")
-            return None
+        if not file.file_path:
+            raise ImageDownloadError("Telegram did not return an image file path", retryable=True)
 
-        async with aiohttp.ClientSession() as session:
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with aiohttp.ClientSession(trust_env=True, timeout=timeout) as session:
             async with session.get(file.file_path) as response:
-                if response.status == 200:
-                    # Read image data
-                    image_data = await response.read()
+                if response.status != 200:
+                    retryable = response.status in {408, 429} or 500 <= response.status < 600
+                    raise ImageDownloadError(f"Telegram download returned HTTP {response.status}",
+                                             retryable=retryable)
 
-                    # Process image using PIL
-                    image = Image.open(io.BytesIO(image_data))
+                image = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    image.extend(chunk)
+                    if len(image) > MAX_FILE_SIZE:
+                        raise ImageDownloadError("image exceeds maximum allowed size")
 
-                    # Convert to RGB if necessary (handles PNG with alpha channel)
-                    if image.mode in ('RGBA', 'LA') or (image.mode == 'P' and 'transparency' in image.info):
-                        background = Image.new('RGB', image.size, (255, 255, 255))
-                        if image.mode == 'P':
-                            image = image.convert('RGBA')
-                        background.paste(image, mask=image.split()[-1])
-                        image = background
-                    elif image.mode != 'RGB':
-                        image = image.convert('RGB')
-
-                    # Resize if the image is too large
-                    max_dimension = 4096  # Telegram's maximum image dimension
-                    if max(image.size) > max_dimension:
-                        ratio = max_dimension / max(image.size)
-                        new_size = tuple(int(dim * ratio) for dim in image.size)
-                        image = image.resize(new_size, Image.Resampling.LANCZOS)
-
-                    # Save as JPEG in memory with high quality
-                    output = io.BytesIO()
-                    image.save(output, format='JPEG', quality=95, optimize=True)
-                    output.seek(0)
-
-                    logger.debug("Image successfully processed for photo sending")
-                    return output.read()
-                else:
-                    logger.error(f"Failed to download image: {response.status}")
-                    return None
-
-    except Exception as e:
-        logger.error(f"Error downloading/processing image: {str(e)}")
-        return None
+                if not image:
+                    raise ImageDownloadError("Telegram returned an empty image", retryable=True)
+                return bytes(image)
+    except ImageDownloadError:
+        raise
+    except (BadRequest, aiohttp.InvalidURL) as error:
+        # python-telegram-bot BadRequest inherits from NetworkError.
+        raise ImageDownloadError(type(error).__name__) from error
+    except (NetworkError, RetryAfter, aiohttp.ClientError, asyncio.TimeoutError) as error:
+        raise ImageDownloadError(type(error).__name__, retryable=True) from error
+    except TelegramError as error:
+        raise ImageDownloadError(type(error).__name__) from error

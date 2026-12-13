@@ -6,3 +6,13 @@ __pycache__
 *.log
 venv
 .env
+.env.*
+data/
+*.sqlite3
+*.sqlite3-*
+bot.log.*
+edited_posts.json
+*.session
+*.session-journal
+*cookies*.json
+.venv

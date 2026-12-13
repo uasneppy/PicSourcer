@@ -38,19 +38,19 @@ PicSourcer is a Telegram bot for channel owners who repost art and want to credi
 ## ✨ Features
 
 **🔍 Automatic sourcing**
-- Picks up every new photo post in the channels it monitors
-- Reverse-searches the highest-resolution version of each photo with the Fluffle API
-- Adds a bold, clickable source link under the existing caption: **by Artist**, or **on Platform** when Fluffle has no artist name
+- Picks up new photos and image documents in the channels it monitors
+- Searches verified local matches first, then Fluffle, then any enabled fallback providers
+- Adds a bold, clickable artist credit under the existing caption
 
-**🎯 Careful match selection**
-- Only trusts the Fluffle confidence tiers you allow (`exact` and `tossUp` by default)
-- Breaks ties by platform (e621 first, because its artist data is the most complete), then by Fluffle's similarity score
-- Cleans up artist credits: strips e621's `_(artist)` suffix, drops meta tags such as `unknown_artist` or `ai_generated`, and removes duplicates
+**🎯 Careful attribution**
+- Automatically credits an exact or independently corroborated match with trustworthy artist evidence, such as valid e621 artist tags or a registered artist’s publication
+- Keeps uploader names and visual similarities as evidence for review
+- Prefers an original publication when the source URL can be linked to a verified artist account
 
 **🤝 Leaves your edits alone**
 - Ignores posts published before the bot started
-- Never edits a post twice. Sourced posts are recorded in `edited_posts.json`, which survives restarts
-- Skips any post you edit by hand, including one you edit while its search is still running
+- Records sourced posts in `edited_posts.json` to avoid applying a second credit
+- Skips a caption update when the bot has already received a manual edit for that post
 - If no confident match is found, the post is left unchanged
 
 **📡 Channel management**
@@ -60,7 +60,7 @@ PicSourcer is a Telegram bot for channel owners who repost art and want to credi
 - `/list_channels` shows each channel's title, ID and 🟢/🔴 status
 
 **🔒 Access control**
-- Every management command requires `/password` first
+- Only the Telegram account configured in `ADMIN_ID` can issue commands, and only in a private chat with the bot
 
 **🛡️ Fluffle-friendly networking**
 - Sends one request at a time, at least 2 seconds apart, as Fluffle's one-concurrent-request rule requires
@@ -75,39 +75,11 @@ PicSourcer is a Telegram bot for channel owners who repost art and want to credi
 
 ### The sourcing pipeline
 
-```mermaid
-flowchart TD
-    A["📨 New photo post in a channel"] --> B{"Bot paused or<br/>channel stopped?"}
-    B -- yes --> X["⏭️ Ignore"]
-    B -- no --> C{"Posted before the bot started,<br/>or channel not monitored?"}
-    C -- yes --> X
-    C -- no --> D{"Already sourced,<br/>or edited by a human?"}
-    D -- yes --> X
-    D -- no --> E{"Bot still has the<br/>Edit messages right?"}
-    E -- no --> X
-    E -- yes --> F["⬇️ Download the largest photo size<br/>(max 5 MB) and convert to RGB JPEG"]
-    F --> G["🗜️ Downscale to 2048 px max<br/>(JPEG, quality 90)"]
-    G --> H["🔎 POST to Fluffle /v1/search<br/>one request at a time, 2 s apart"]
-    H --> I{"Any result in an accepted tier?<br/>(default: exact, tossUp)"}
-    I -- no --> Y["🤷 Leave the post unedited"]
-    I -- yes --> J["🏆 Pick the best result:<br/>tier, then platform priority, then score"]
-    J --> K["✍️ Append the bold source link<br/>to the caption"]
-    K --> L["💾 Edit the caption and record the post<br/>in edited_posts.json"]
-```
+The bot checks verified Telegram file IDs and exact image fingerprints before making network requests. It searches Fluffle first, FuzzySearch and SauceNAO together when enabled, then e621 IQDB and optional Google Web Detection. Each stage stops once the accumulated evidence supports an automatic credit. Downloads are limited to 5 MB, and the image is encoded once as a JPEG for the providers.
 
-What the edited caption looks like:
+If automatic attribution is uncertain, the bot collects matching evidence for private review. It can use local OCR to look for signatures around image edges and compare perceptual hashes with previously verified images. A miss is retried after 24 hours and seven days. Manual edits cancel outstanding work for the post. To protect captions after a restart, a delayed result can go to review, and automation only edits posts whose original messages are still held by the running bot.
 
-```text
-Fresh commission for the weekend! 🎨
-
-by ArtistName            ← bold, links to the original post
-```
-
-| Situation | Link text added under the caption |
-| --- | --- |
-| Fluffle returns artist credits | **by Name1, Name2** |
-| No usable credits | **on e621**, **on Fur Affinity**, … (the platform's name) |
-| A Bluesky match with no credits | **Автор на Bluesky 💎** (Ukrainian for "Author on Bluesky") |
+An edited caption retains its existing text and appends a bold source link such as **by ArtistName**.
 
 ### Authentication and channel management
 
@@ -117,8 +89,6 @@ sequenceDiagram
     participant Bot as PicSourcer bot
     participant TG as Telegram Bot API
     participant Store as monitored_channels.json
-    Admin->>Bot: /password YOUR_PASSWORD
-    Bot-->>Admin: Authentication successful
     Admin->>Bot: /add_channel -100...
     Bot->>TG: getChatMember(channel, bot)
     TG-->>Bot: can_edit_messages = true
@@ -167,9 +137,6 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-> [!TIP]
-> Name the virtual environment `venv` and put it in the project folder. The systemd unit expects the interpreter at `venv/bin/python`.
-
 ### 3. Configure
 
 Create a `.env` file in the project folder. The bot loads it automatically.
@@ -177,9 +144,9 @@ Create a `.env` file in the project folder. The bot loads it automatically.
 ```dotenv
 # Required
 TELEGRAM_BOT_TOKEN=123456789:replace-with-your-bot-token
-BOT_PASSWORD=choose-a-long-random-password
+ADMIN_ID=123456789
 
-# Where monitored_channels.json is stored. The default (/data) only works as root.
+# Writable directory for monitored channels, reviews, and logs.
 DATA_DIR=./data
 
 # Identify your app to Fluffle (quote any value that contains spaces)
@@ -193,7 +160,7 @@ FLUFFLE_USER_AGENT="MyChannelSourcer/1.0 (by your-name on Telegram)"
 ```
 
 > [!IMPORTANT]
-> **Set `BOT_PASSWORD`.** It's the password admins send with `/password` to manage the bot. There is no default: if it's empty or unset, nobody can log in, and the bot logs a warning on startup. Use a long random value, for example from `openssl rand -base64 24`.
+> **Set `ADMIN_ID` to your numeric Telegram user ID.** Use your personal user ID rather than a username or channel ID. Restart the foreground bot after editing `.env`. For systemd, rerun the installer to copy the new configuration. If the ID is missing or invalid, private commands are disabled and monitoring continues for configured channels.
 
 ### 4. Run
 
@@ -205,7 +172,7 @@ source venv/bin/activate
 python bot.py
 ```
 
-Run it from the project folder: `DATA_DIR=./data`, `edited_posts.json` and `bot.log` are all relative to the working directory.
+Run it from the project folder. With `DATA_DIR=./data`, the bot stores its runtime files under `./data`.
 
 </details>
 
@@ -216,27 +183,24 @@ Run it from the project folder: `DATA_DIR=./data`, `edited_posts.json` and `bot.
 sudo bash install_service.sh
 ```
 
-The installer:
+The installer checks `TELEGRAM_BOT_TOKEN` and `ADMIN_ID` before switching the service to a new release. It installs a copy of the application under `/opt/picsourcer` and builds dependencies in the release's virtual environment as the dedicated `picsourcer` user. The service reads a root-owned configuration copy from `/etc/picsourcer/picsourcer.env` and writes runtime state only under `/var/lib/picsourcer`.
 
-1. checks that `.env` exists and defines `TELEGRAM_BOT_TOKEN`
-2. stops and disables any existing `telegram_bot` service
-3. fills in the project path in [`telegram_bot.service`](telegram_bot.service) and installs it to `/etc/systemd/system/`
-4. enables and starts the service, then prints its status
-
-The unit runs `venv/bin/python bot.py` from the project folder, loads `.env` through `EnvironmentFile`, and restarts the bot 10 s after any exit. It sets no `User=`, so the bot runs as root.
+For a migration from the previous checkout-based service, back up the old data directory and `edited_posts.json`. To carry this state over, stop the service during the migration, copy state files into `/var/lib/picsourcer`, and make the state files writable by the `picsourcer` user. The installer leaves existing files in that directory in place.
 
 ```bash
-sudo systemctl status telegram_bot      # check status
-sudo systemctl restart telegram_bot     # restart after changing .env or bot.py
-sudo journalctl -u telegram_bot -f      # follow the logs
+sudo systemctl status telegram_bot
+sudo systemctl restart telegram_bot
+sudo journalctl -u telegram_bot -f
 ```
+
+Rerun the installer to publish code or configuration changes from the checkout.
 
 </details>
 
 <details>
 <summary><b>Option C: with Docker</b></summary>
 
-`.env` is not copied into the image (it's listed in `.dockerignore`), so pass it at runtime, including `BOT_PASSWORD`:
+`.env` is not copied into the image (it's listed in `.dockerignore`), so pass it at runtime, including `ADMIN_ID`:
 
 ```bash
 docker build -t picsourcer .
@@ -250,25 +214,19 @@ docker run -d --name picsourcer \
 > [!WARNING]
 > `docker run --env-file` keeps quotes as part of the value, so leave values **unquoted** in the file you pass to Docker. Also leave `DATA_DIR` unset there (it defaults to `/data`, the mounted volume).
 
-By default, `edited_posts.json` and `bot.log` are written to the container's working directory (`/app`), not to the volume. To keep them on the volume as well, run from `/data`:
-
-```bash
-docker run -d --name picsourcer --env-file .env \
-  -v picsourcer-data:/data -w /data --restart unless-stopped \
-  picsourcer python /app/bot.py
-```
+Keep `/data` mounted to retain channels, verified attributions, reviews, and logs across container replacements.
 
 </details>
 
 ## 🔧 Configuration
 
-Settings are read from environment variables in [`config.py`](config.py) (and `BOT_PASSWORD` in [`bot.py`](bot.py)). A `.env` file in the project folder is loaded automatically, but variables already set in the environment take precedence over it.
+Settings are read from environment variables in [`config.py`](config.py). A `.env` file in the project folder is loaded automatically, but variables already set in the environment take precedence over it.
 
 | Variable | Required | Default | Description |
 | --- | :---: | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | ✅ | *(empty)* | Bot token from @BotFather. |
-| `BOT_PASSWORD` | ✅ | *(empty)* | Password for `/password`. Read in [`bot.py`](bot.py). When empty, nobody can log in. |
-| `DATA_DIR` | – | `/data` | Folder for `monitored_channels.json`. It's created on startup, so it must be writable: set it (for example `./data`) when you don't run as root. |
+| `ADMIN_ID` | ✅ | *(empty)* | Numeric Telegram user ID allowed to use commands in a private chat. |
+| `DATA_DIR` | – | `/data` | Writable directory for all runtime state. Set it to `./data` for foreground use. The systemd service uses `/var/lib/picsourcer`. |
 | `MONITORED_CHANNELS` | – | *(empty)* | Comma-separated starting list of channel IDs. Only used when `$DATA_DIR/monitored_channels.json` is missing or unreadable. |
 | `LOG_LEVEL` | – | `DEBUG` | Python logging level, in uppercase: `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
 | `FLUFFLE_API_URL` | – | `https://api.fluffle.xyz/v1/search` | Fluffle search endpoint. |
@@ -276,7 +234,7 @@ Settings are read from environment variables in [`config.py`](config.py) (and `B
 | `FLUFFLE_INCLUDE_NSFW` | – | `true` | Whether to include adult results. Only the value `true` (any letter case) turns it on. Most furry art and **all** Twitter/Bluesky results need it, because Fluffle marks every Twitter/Bluesky image as explicit. |
 | `FLUFFLE_LIMIT` | – | `32` | How many candidate results Fluffle returns. Values outside 8–32 are clamped to that range. |
 | `FLUFFLE_PLATFORMS` | – | *(empty = all)* | Comma-separated list of platforms to search. See [Supported platforms](#-supported-platforms). |
-| `FLUFFLE_ACCEPTED_MATCHES` | – | `exact,tossUp` | Confidence tiers allowed to trigger a caption edit: `exact`, `tossUp`, `alternative`, `unlikely` (any letter case). |
+| `FLUFFLE_ACCEPTED_MATCHES` | – | `exact,tossUp` | Fluffle confidence tiers allowed to contribute to automatic attribution. The current pipeline requires `exact` with sufficient artist evidence. Other tiers may still be shown in review. |
 | `FLUFFLE_TIMEOUT` | – | `30` | Timeout in seconds for each Fluffle request. |
 | `FLUFFLE_MAX_DIMENSION` | – | `2048` | Images are shrunk to this many pixels on the longest edge before upload. |
 
@@ -291,7 +249,7 @@ Settings are read from environment variables in [`config.py`](config.py) (and `B
 | Confidence tier order | `config.py`, `MATCH_ORDER` | `exact` > `tossUp` > `alternative` > `unlikely` |
 | Platform tie-break order | `config.py`, `PLATFORM_PRIORITY` | see [Supported platforms](#-supported-platforms) |
 | e621 tags ignored as artist names | `config.py`, `META_ARTIST_TAGS` | `unknown_artist`, `anonymous_artist`, `avoid_posting`, `third-party_edit`, `sound_warning`, `epilepsy_warning`, `ai_generated`, `stable_diffusion`, `novelai` |
-| Caption length cap | `bot.py`, `handle_channel_post` | captions longer than 1000 characters are cut to 997 + `...` before the link is added |
+| Caption length cap | `bot.py`, `apply_source` | 1,024 characters including the credit. Posts whose credit will not fit keep their original caption. |
 
 </details>
 
@@ -300,32 +258,83 @@ Settings are read from environment variables in [`config.py`](config.py) (and `B
 | Path | Contents |
 | --- | --- |
 | `$DATA_DIR/monitored_channels.json` | JSON list of monitored channel IDs |
-| `$DATA_DIR/logs/` | Created on startup but not used yet |
-| `./edited_posts.json` | `channel_id:message_id` keys of posts that were sourced or edited by hand. These posts are never touched again. |
-| `./bot.log` | Rotating log (1 MB per file, 5 backups), also printed to the console |
-| `/tmp/telegram_bot.pid` | Process ID of the running bot, removed on shutdown |
+| `$DATA_DIR/edited_posts.json` | Post IDs that were already sourced or manually edited |
+| `$DATA_DIR/logs/bot.log` | Rotating log (1 MB per file, 5 backups), also printed to the console |
+| `$DATA_DIR/attribution.sqlite3` | Verified sources, artist accounts, pending reviews, and retry times |
 
-`./` means the bot's working directory.
+### Optional providers and review
+
+`PICSOURCER_PROVIDERS` is a comma-separated opt-in list. Leave it empty for Fluffle-only network search. Enable only services whose upload and account terms you accept.
+
+| Entry | Destination | Credentials |
+| --- | --- | --- |
+| `FuzzySearch` | `api-next.fuzzysearch.net` | `FUZZYSEARCH_API_KEY` |
+| `SauceNAO` | `saucenao.com` | `SAUCENAO_API_KEY` |
+| `e621 IQDB` | `e621.net` | Anonymous by default, with paced requests |
+| `e621 metadata` | `e621.net` | Anonymous, for artist tags and publication links on exact matches |
+| `Google` | `vision.googleapis.com` | `GOOGLE_VISION_API_KEY` |
+
+`PICSOURCER_OCR=1` enables local signature extraction when the `tesseract` executable and language data are installed. Extracted handles and URLs are review leads. Similar images from the verified cache are also review leads. The SQLite database at `$DATA_DIR/attribution.sqlite3` retains verified images, artist accounts and aliases, pending reviews, and retry times. Keep this file with the bot’s other runtime state.
+
+Use these commands in your private chat with the bot from the account configured in `ADMIN_ID`:
+
+- `/review_source [POST_ID]` lists pending reviews or shows the evidence and current image ID for a specific post.
+- `/verify_source POST_ID IMAGE_ID HTTPS_URL Artist Name` records a verified attribution for the image ID reported by `/review_source`. If a caption update fails, the choice stays pending and the command can be retried. Future reposts of that verified image can reuse the attribution.
+- `/artist_account Artist Name | Alias | HTTPS_ACCOUNT_URL` registers a verified account and alias. Publication URL checks currently support X/Twitter status links and Bluesky post links under a registered account.
+- Set `PICSOURCER_REVIEW_CHAT_ID` to the same ID as `ADMIN_ID` to receive optional review notifications.
+
+### Provider benchmark
+
+Use `benchmark.py` before enabling an experimental provider for routine use. Prepare a JSON manifest containing at least 200 distinct images from the intended channel mix, including at least 100 previous misses. Label the known artists and verified original publication URLs where available. Each entry looks like:
+
+```json
+{
+  "image": "images/example.jpg",
+  "previous_miss": true,
+  "artists": ["Verified artist"],
+  "original_urls": ["https://example.org/art/example"]
+}
+```
+
+Run the benchmark with the same manifest for each provider:
+
+```sh
+venv/bin/python benchmark.py sample.json \
+  --provider FuzzySearch --provider SauceNAO --provider 'e621 IQDB' \
+  --report benchmark-results.json
+```
+
+The benchmark has no Telegram connection. Each explicitly selected remote provider receives the sample images. Use the report to compare coverage, recoveries over Fluffle, original publication rates, incorrect automatic credits, failures and latency. It keeps unresolved and unlabeled images visible. The staged report uses production attribution logic, available artist account data in read-only mode, and the configured e621 metadata setting. It bypasses the image cache to measure providers. The 99% threshold uses a one-sided 95% lower confidence bound and remains unjudged until there are at least 100 adjudicated automatic credits and no unlabeled credits. Use `--price PROVIDER USD_PER_REQUEST FREE_MONTHLY_REQUESTS` and `--monthly-images` to add a cost estimate. For a paid last-resort provider, use the expected monthly fallback volume when estimating costs.
+
+To compare FuzzySearch’s local index, use the [official CLI](https://github.com/Syfaro/fuzzysearch-cli) with its downloaded database and the same sample:
+
+```sh
+fuzzysearch-cli match-images --database-path /path/to/dump.gz /absolute/sample/images per-file /tmp/fuzzy-results.csv
+venv/bin/python benchmark.py sample.json --local-fuzzy-csv /tmp/fuzzy-results.csv --report local-comparison.json
+```
+
+The CSV supplies candidate URLs. Review and label those URLs before treating them as verified artist credits. This comparison also queries Fluffle for the baseline.
 
 ## 🎮 Usage
 
 ### Commands
 
-| Command | Login needed | What it does |
-| --- | :---: | --- |
-| `/start` | – | Shows a welcome message and a short list of commands. |
-| `/password <password>` | – | Logs in your Telegram account for this bot until the next restart. |
-| `/add_channel <channel_id>` | 🔒 | Checks that the ID starts with `-100` and that the bot can edit messages in the channel, then starts monitoring it. |
-| `/delete_channel <channel_id>` | 🔒 | Removes a channel from the monitoring list. |
-| `/list_channels` | 🔒 | Lists monitored channels with their title, ID and status. |
-| `/stop <channel_id>` | 🔒 | Stops editing posts in one monitored channel. |
-| `/resume <channel_id>` | 🔒 | Resumes a channel stopped with `/stop`. |
-| `/pause` | 🔒 | Turns processing on or off for **all** channels. |
-| `/help` | 🔒 | Sends the built-in help text (see [known limitations](#known-limitations)). |
+The bot silently ignores commands from other accounts and commands sent outside your private chat.
+
+| Command | What it does |
+| --- | --- |
+| `/start` | Shows a welcome message and a short list of commands. |
+| `/add_channel <channel_id>` | Checks that the ID starts with `-100` and that the bot can edit messages in the channel, then starts monitoring it. |
+| `/delete_channel <channel_id>` | Removes a channel from the monitoring list. |
+| `/list_channels` | Lists monitored channels with their title, ID and status. |
+| `/stop <channel_id>` | Stops editing posts in one monitored channel. |
+| `/resume <channel_id>` | Resumes a channel stopped with `/stop`. |
+| `/pause` | Toggles processing for all channels. |
+| `/help` | Shows the command reference. |
 
 ### Typical flow
 
-1. **Log in.** Message your bot privately and send `/password <password>`.
+1. **Open a private chat.** Send `/start` from the account configured in `ADMIN_ID`.
 2. **Add a channel.** Send `/add_channel -100XXXXXXXXXX`. The bot confirms once it has checked its admin rights.
 3. **Post as usual.** Publish a photo in the channel. Shortly afterwards the caption gets a source link, if Fluffle finds a confident match.
 4. **Manage channels.** Use `/list_channels` to check status, `/stop` and `/resume` for individual channels, and `/delete_channel` to remove one.
@@ -339,7 +348,7 @@ Settings are read from environment variables in [`config.py`](config.py) (and `B
 | 🔴 | **Stopped** | The channel was stopped with `/stop`, so its posts aren't edited. |
 
 > [!NOTE]
-> Logins, `/stop` and `/pause` are kept in memory only. After a restart you need to log in again, and every monitored channel becomes 🟢 Active and unpaused.
+> The `/stop` and `/pause` states reset on restart.
 
 ## 🌐 Supported platforms
 
@@ -365,14 +374,14 @@ PicSourcer/
 ├── bot.py                   # Entry point: SourceBot class, commands, channel-post pipeline, caption editing
 ├── image_search.py          # Fluffle client: pacing, retries, result ranking, artist-credit cleanup
 ├── config.py                # Environment config, Fluffle tuning, platform tables, channel list storage
-├── utils.py                 # Downloads Telegram photos and converts them to RGB JPEG
+├── utils.py                 # Downloads Telegram photos within the size limit
 ├── logger.py                # "SourceBot" logger: console output plus rotating bot.log
 ├── requirements.txt         # pip dependencies
 ├── pyproject.toml           # Project metadata (picsourcer 2.0.0, Python >= 3.11)
 ├── Dockerfile               # python:3.12-slim image that runs `python bot.py`
 ├── .dockerignore            # Keeps .env, venv, logs and caches out of the image
 ├── .gitignore               # Keeps .env, Telethon sessions, cookie exports, logs and runtime data out of git
-├── telegram_bot.service     # systemd unit template (__WORKDIR__ is filled in by the installer)
+├── telegram_bot.service     # systemd unit for the unprivileged picsourcer service
 ├── install_service.sh       # Installs, enables and starts the systemd service
 ├── monitored_channels.json  # Empty placeholder; the live list is kept in $DATA_DIR
 └── .replit                  # Replit workspace config
@@ -384,13 +393,12 @@ PicSourcer/
 | --- | --- |
 | `PermissionError` or `Read-only file system` for `/data` at startup | The default `DATA_DIR` isn't writable. Set `DATA_DIR=./data` (or another writable path). |
 | Crash in `logger.py` at startup (`TypeError` or `AttributeError`) | `LOG_LEVEL` must be an uppercase level name, such as `INFO`. |
-| `install_service.sh` prints ``syntax error near unexpected token `('`` | A `.env` value with spaces or parentheses (usually `FLUFFLE_USER_AGENT`) isn't quoted. Wrap it in double quotes. |
 | `/add_channel` replies *Invalid channel ID format* | Channel IDs start with `-100`. |
 | `/add_channel` says the bot *lacks editing permissions* | Give the bot the **Edit messages of others** admin right in that channel. |
 | `/add_channel` replies *Channel not found* or *Failed to add channel* | The ID is wrong, or the bot hasn't been added to the channel as an admin. |
-| *You need to authenticate first!* after a restart | Logins are kept in memory. Send `/password` again. |
-| Photo posts never get a source | Work through this checklist:<br/>• the channel shows 🟢 in `/list_channels`<br/>• `/pause` isn't switched on<br/>• the image was sent as a photo, not as a file<br/>• it was posted after the bot started<br/>• `FLUFFLE_INCLUDE_NSFW=true`<br/>• `FLUFFLE_ACCEPTED_MATCHES` isn't too strict<br/>Then set `LOG_LEVEL=DEBUG` and look in the log for `Fluffle found no sufficiently confident match`. |
-| Log shows `Fluffle request failed (400)` | Check `FLUFFLE_PLATFORMS` for typos, and for literal quotes if you use Docker's `--env-file`. |
+| The bot stays silent in your private chat | Check that `ADMIN_ID` matches your numeric Telegram user ID and restart the bot after changing it. |
+| Photo posts never get a source | Work through this checklist:<br/>• the channel shows 🟢 in `/list_channels`<br/>• `/pause` isn't switched on<br/>• Telegram identified the attachment as a photo or image document<br/>• it was posted after the bot started<br/>• `FLUFFLE_INCLUDE_NSFW=true`<br/>• `FLUFFLE_ACCEPTED_MATCHES` isn't too strict<br/>Then set `LOG_LEVEL=DEBUG` and look in the log for `No source found for message`. |
+| Log shows `Fluffle search failed (http_400)` | Check `FLUFFLE_PLATFORMS` for typos, and for literal quotes if you use Docker's `--env-file`. |
 | Log shows `Fluffle rate-limited (429)` | The bot already retries. Make sure only one copy of the bot is running against Fluffle. |
 | A post I edited by hand never got a source | This is intended: posts edited by hand are skipped and remembered in `edited_posts.json`. |
 
@@ -407,13 +415,13 @@ Nothing. The post stays exactly as it was.
 Whatever Fluffle lists as credits. On e621 these come from the artist tags. On other platforms it's usually the account that uploaded the image, which isn't always the artist.
 
 **Is my caption formatting kept?**
-Your caption's text is kept, but the bot rebuilds it from plain text, so Telegram formatting such as bold, italics, hidden text links or custom emoji is lost when the source is added. Markdown links typed literally as `[text](url)` are kept.
+The bot keeps the caption text and its Telegram entities, including hidden links and formatting, then appends the source credit. If the result exceeds Telegram's caption limit, the caption remains as written.
 
 **What about albums or images sent as files?**
-Only photos are processed. Telegram delivers each photo in an album as a separate message, so each one can get its own source link. Images sent as files (documents) are ignored.
+Telegram delivers each image in an album as a separate message. Photos and documents with an image MIME type can each get a source link.
 
 **Can several people manage the bot?**
-Yes. Anyone who knows the password can log in, and everyone shares the same channel list.
+Only the Telegram account configured in `ADMIN_ID` can manage the bot.
 
 **Do I need a Fluffle account or API key?**
 No. Fluffle only asks for an identifiable User-Agent and one request at a time, and the bot handles both.
@@ -422,9 +430,8 @@ No. Fluffle only asks for an identifiable User-Agent and one request at a time, 
 
 ### Known limitations
 
-- There is one shared password (`BOT_PASSWORD`), compared as plain text. Logins, stopped channels and the pause state reset on restart.
-- `/help` sends its text in MarkdownV2 mode without escaping reserved characters (`.`, `-`, `(` …), so Telegram may reject the message. The [command table](#commands) has the same information.
-- The bot replaces Python's handlers for `SIGINT`, `SIGTERM` and `SIGHUP`, and those handlers only log the signal without stopping polling. As a result, `Ctrl+C`, `systemctl stop` and `docker stop` may only stop the bot once it is force-killed (after 30 s under the bundled systemd unit).
+- Telegram offers no conditional caption update. An edit made after the bot submits its request can race that update.
+
 - The bot uses Fluffle's `/v1/search` endpoint, which Fluffle now calls legacy and doesn't recommend for new projects.
 
 Need more help? [Open an issue](https://github.com/uasneppy/PicSourcer/issues).

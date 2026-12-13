@@ -1,6 +1,6 @@
 import logging
 from logging.handlers import RotatingFileHandler
-from config import LOG_LEVEL, LOG_FORMAT
+from config import LOG_LEVEL, LOG_FORMAT, LOGS_DIR
 
 def setup_logger():
     # Create logger
@@ -15,7 +15,7 @@ def setup_logger():
 
     # Create file handler
     file_handler = RotatingFileHandler(
-        'bot.log',
+        LOGS_DIR / 'bot.log',
         maxBytes=1024 * 1024,  # 1MB
         backupCount=5
     )

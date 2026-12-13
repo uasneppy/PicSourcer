@@ -1,6 +1,7 @@
 import asyncio
 import io
 import re
+from dataclasses import dataclass
 from typing import Optional, Dict, List
 
 import aiohttp
@@ -43,6 +44,18 @@ _MIN_SEARCH_INTERVAL = 2.0
 _MATCH_RANK = {name.lower(): i for i, name in enumerate(MATCH_ORDER)}
 
 
+@dataclass(frozen=True)
+class SearchResult:
+    provider: str
+    candidates: list[dict]
+    source: dict | None = None
+    failure_reason: str | None = None
+
+
+class FluffleSearchError(Exception):
+    pass
+
+
 class ImageSearcher:
     """Reverse-image searcher backed by the Fluffle API (https://fluffle.xyz).
 
@@ -72,51 +85,48 @@ class ImageSearcher:
         if self._session is None or self._session.closed:
             # Fluffle requires a descriptive, identifiable User-Agent on every call.
             self._session = aiohttp.ClientSession(
-                headers={"User-Agent": FLUFFLE_USER_AGENT}
+                headers={"User-Agent": FLUFFLE_USER_AGENT}, trust_env=True
             )
         return self._session
 
     async def search_image(self, bot, image_data: bytes) -> Optional[Dict]:
-        """Reverse-search an image via Fluffle and return the best source.
+        """Return the best source in the original format for existing callers."""
+        return (await self.search(image_data)).source
 
-        Returns ``{"source_url", "source_name", "author_nickname"}`` or ``None``
-        when no sufficiently confident match is found. ``bot`` is accepted for
-        backwards compatibility with the previous call signature and is unused.
-        """
+    async def search(self, image_data: bytes, *, prepared: bytes | None = None) -> SearchResult:
+        """Return Fluffle candidates and distinguish failures from genuine misses."""
+        try:
+            payload = prepared if prepared is not None else await asyncio.to_thread(self._prepare_image, image_data)
+        except Image.DecompressionBombError:
+            return SearchResult("Fluffle", [], failure_reason="image_too_large")
+        except (OSError, ValueError):
+            return SearchResult("Fluffle", [], failure_reason="invalid_image")
+
         async with self._lock:
-            # Basic client-side pacing between requests.
-            now = asyncio.get_event_loop().time()
+            now = asyncio.get_running_loop().time()
             gap = now - self._last_search_time
             if gap < _MIN_SEARCH_INTERVAL:
                 await asyncio.sleep(_MIN_SEARCH_INTERVAL - gap)
 
             try:
-                # Downscale/re-encode off the event loop (PIL is blocking).
-                payload = await asyncio.get_event_loop().run_in_executor(
-                    None, self._prepare_image, image_data
-                )
-                response = await self._query_fluffle(payload)
-            except Exception as e:
-                logger.error(f"Error during Fluffle image search: {e}", exc_info=True)
-                response = None
+                results = await self._query_fluffle(payload)
+            except FluffleSearchError as error:
+                return SearchResult("Fluffle", [], failure_reason=str(error))
             finally:
-                self._last_search_time = asyncio.get_event_loop().time()
+                self._last_search_time = asyncio.get_running_loop().time()
 
-        if not response:
-            return None
+        logger.debug("Fluffle returned %s result(s)", len(results))
+        try:
+            best = self._select_best_result(results)
+            if not best:
+                return SearchResult("Fluffle", results)
 
-        results = response.get("results") or []
-        logger.debug(f"Fluffle returned {len(results)} result(s)")
-
-        best = self._select_best_result(results)
-        if not best:
-            logger.info("Fluffle found no sufficiently confident match")
-            return None
-
-        source_url = best.get("location", "")
-        platform = best.get("platform", "")
-        source_name = self._display_name(platform)
-        author_nickname = self._extract_credits(best, platform)
+            source_url = best["location"]
+            platform = best.get("platform", "")
+            source_name = self._display_name(platform)
+            author_nickname = self._extract_credits(best, platform)
+        except (AttributeError, TypeError, ValueError):
+            return SearchResult("Fluffle", results, failure_reason="invalid_response")
 
         logger.info(
             f"Fluffle match: {source_name} (match={best.get('match')}, "
@@ -124,11 +134,15 @@ class ImageSearcher:
             + (f" by {author_nickname}" if author_nickname else "")
         )
 
-        return {
-            "source_url": source_url,
-            "source_name": source_name,
-            "author_nickname": author_nickname,
-        }
+        return SearchResult(
+            "Fluffle",
+            results,
+            source={
+                "source_url": source_url,
+                "source_name": source_name,
+                "author_nickname": author_nickname,
+            },
+        )
 
     def _display_name(self, platform: str) -> str:
         """Human-readable platform name for captions (e.g. 'Fur Affinity')."""
@@ -137,7 +151,7 @@ class ImageSearcher:
 
     # ------------------------------------------------------------------ request
 
-    async def _query_fluffle(self, image_data: bytes) -> Optional[dict]:
+    async def _query_fluffle(self, image_data: bytes) -> list[dict]:
         """POST the image to Fluffle, retrying briefly on 429 / 5xx responses."""
         max_attempts = 3
         backoff = 2.0
@@ -166,40 +180,35 @@ class ImageSearcher:
                     FLUFFLE_API_URL, data=form, timeout=timeout
                 ) as resp:
                     if resp.status == 200:
-                        return await resp.json()
+                        try:
+                            response = await resp.json()
+                        except (aiohttp.ContentTypeError, ValueError) as error:
+                            raise FluffleSearchError("invalid_response") from error
 
-                    body = (await resp.text())[:300]
-                    if resp.status == 429:
-                        logger.warning(
-                            f"Fluffle rate-limited (429), attempt "
-                            f"{attempt}/{max_attempts}"
-                        )
-                    elif resp.status in (500, 503):
-                        logger.warning(
-                            f"Fluffle unavailable ({resp.status}), attempt "
-                            f"{attempt}/{max_attempts}: {body}"
-                        )
-                    else:
-                        # 400/413/415/422 are client-side problems; don't retry.
-                        logger.error(
-                            f"Fluffle request failed ({resp.status}): {body}"
-                        )
-                        return None
+                        results = response.get("results") if isinstance(response, dict) else None
+                        if not isinstance(results, list) or any(
+                            not isinstance(result, dict) for result in results
+                        ):
+                            raise FluffleSearchError("invalid_response")
+                        return results
+
+                    failure_reason = f"http_{resp.status}"
+                    if resp.status not in (429, 500, 503):
+                        raise FluffleSearchError(failure_reason)
             except asyncio.TimeoutError:
-                logger.warning(
-                    f"Fluffle request timed out, attempt {attempt}/{max_attempts}"
-                )
-            except aiohttp.ClientError as e:
-                logger.warning(
-                    f"Fluffle network error, attempt {attempt}/{max_attempts}: {e}"
-                )
+                failure_reason = "timeout"
+            except aiohttp.ClientError:
+                failure_reason = "network_error"
 
+            logger.warning(
+                "Fluffle search failed (%s), attempt %s/%s",
+                failure_reason, attempt, max_attempts,
+            )
             if attempt < max_attempts:
                 await asyncio.sleep(backoff)
                 backoff *= 2
 
-        logger.error("Fluffle request failed after retries")
-        return None
+        raise FluffleSearchError(failure_reason)
 
     # ------------------------------------------------------------- result choice
 
@@ -258,26 +267,23 @@ class ImageSearcher:
 
     def _prepare_image(self, image_data: bytes) -> bytes:
         """Downscale / re-encode so the upload respects Fluffle's size limits."""
-        try:
-            img = Image.open(io.BytesIO(image_data))
-            if img.mode != "RGB":
-                img = img.convert("RGB")
+        with Image.open(io.BytesIO(image_data)) as original:
+            if "A" in original.getbands() or "transparency" in original.info:
+                rgba = original.convert("RGBA")
+                image = Image.new("RGB", rgba.size, "white")
+                image.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                image = original.convert("RGB")
 
-            longest = max(img.size)
+            longest = max(image.size)
             if longest > FLUFFLE_MAX_DIMENSION:
                 ratio = FLUFFLE_MAX_DIMENSION / longest
-                new_size = (
-                    max(1, int(img.width * ratio)),
-                    max(1, int(img.height * ratio)),
-                )
-                img = img.resize(new_size, Image.Resampling.LANCZOS)
+                size = (max(1, int(image.width * ratio)), max(1, int(image.height * ratio)))
+                image = image.resize(size, Image.Resampling.LANCZOS)
 
             out = io.BytesIO()
-            img.save(out, format="JPEG", quality=90, optimize=True)
+            image.save(out, format="JPEG", quality=90, optimize=True)
             return out.getvalue()
-        except Exception as e:
-            logger.warning(f"Image preprocessing failed, using original bytes: {e}")
-            return image_data
 
     async def cleanup(self):
         """Close the shared HTTP session."""

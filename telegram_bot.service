@@ -5,17 +5,23 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# __WORKDIR__ is substituted with the install directory by install_service.sh.
-WorkingDirectory=__WORKDIR__
-EnvironmentFile=__WORKDIR__/.env
+User=picsourcer
+StateDirectory=picsourcer
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/picsourcer
+EnvironmentFile=/etc/picsourcer/picsourcer.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=__WORKDIR__/venv/bin/python bot.py
-Restart=always
+ExecStart=/usr/bin/env DATA_DIR=/var/lib/picsourcer /opt/picsourcer/current/venv/bin/python /opt/picsourcer/current/bot.py
+Restart=on-failure
 RestartSec=10
-TimeoutStartSec=60
 TimeoutStopSec=30
 KillMode=mixed
+UMask=0077
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/picsourcer
 
 [Install]
 WantedBy=multi-user.target

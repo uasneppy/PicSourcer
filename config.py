@@ -1,5 +1,6 @@
 import os
 import json
+import tempfile
 from pathlib import Path
 from typing import List
 from dotenv import load_dotenv
@@ -22,6 +23,13 @@ LOGS_DIR.mkdir(parents=True, exist_ok=True)
 # ==============================================================================
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+
+try:
+    # Telegram user IDs have at most 52 significant bits.
+    admin_id = int(os.getenv("ADMIN_ID", ""), 10)
+    ADMIN_ID = admin_id if 0 < admin_id < 2**52 else None
+except ValueError:
+    ADMIN_ID = None
 
 # ==============================================================================
 # Persistent Files
@@ -158,12 +166,21 @@ def _load_channels() -> List[str]:
     ]
 
 
-def _save_channels(channels: List[str]) -> None:
+def write_json_atomic(path: Path, data) -> None:
+    """Replace a state file only after its complete contents have been written."""
+    temporary_path = None
     try:
-        with open(CHANNELS_FILE, "w") as f:
-            json.dump(channels, f, indent=2)
-    except Exception as e:
-        print(f"Error saving channels: {e}")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as handle:
+            temporary_path = Path(handle.name)
+            json.dump(data, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 MONITORED_CHANNELS = _load_channels()
@@ -174,16 +191,18 @@ def is_monitored_channel(channel_id: str) -> bool:
 
 
 def get_monitored_channels() -> List[str]:
-    return MONITORED_CHANNELS
+    return MONITORED_CHANNELS.copy()
 
 
 def add_monitored_channel(channel_id: str) -> None:
     if channel_id not in MONITORED_CHANNELS:
-        MONITORED_CHANNELS.append(channel_id)
-        _save_channels(MONITORED_CHANNELS)
+        updated = [*MONITORED_CHANNELS, channel_id]
+        write_json_atomic(CHANNELS_FILE, updated)
+        MONITORED_CHANNELS[:] = updated
 
 
 def remove_monitored_channel(channel_id: str) -> None:
     if channel_id in MONITORED_CHANNELS:
-        MONITORED_CHANNELS.remove(channel_id)
-        _save_channels(MONITORED_CHANNELS)
+        updated = [channel for channel in MONITORED_CHANNELS if channel != channel_id]
+        write_json_atomic(CHANNELS_FILE, updated)
+        MONITORED_CHANNELS[:] = updated
