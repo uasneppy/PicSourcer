@@ -146,12 +146,13 @@ class Providers:
                                data=self.upload("image", image))
         digest = hashlib.sha256(original).hexdigest()
         results = []
-        if not isinstance(data, dict) or not isinstance(data.get("matches"), list):
-            logger.debug("FuzzySearch expected an object with a matches array, received type=%s",
+        matches = data.get("matches") if isinstance(data, dict) else data
+        if not isinstance(matches, list):
+            logger.debug("FuzzySearch expected a result array, received type=%s",
                          type(data).__name__)
             raise ProviderError("missing_or_invalid_matches_array")
-        logger.debug("FuzzySearch response matches=%s", len(data["matches"]))
-        for index, row in enumerate(data["matches"]):
+        logger.debug("FuzzySearch response matches=%s", len(matches))
+        for index, row in enumerate(matches):
             if not isinstance(row, dict) or not isinstance(row.get("site"), str):
                 logger.debug("FuzzySearch match row=%s has a missing or invalid site field", index)
                 raise ProviderError("invalid_match_site")
@@ -255,5 +256,10 @@ class Providers:
         return SearchResult(name, [], failure_reason=reason)
 
     async def e621_post(self, post_id):
-        return (await self.json("e621 metadata", "GET",
-                                f"https://e621.net/posts/{int(post_id)}.json"))["post"]
+        data = await self.json("e621 metadata", "GET",
+                               f"https://e621.net/posts/{int(post_id)}.json",
+                               params={"mode": "extended"})
+        post = data.get("post", data) if isinstance(data, dict) else None
+        if not isinstance(post, dict) or not isinstance(post.get("tags"), dict):
+            raise ProviderError("invalid_post_metadata")
+        return post
