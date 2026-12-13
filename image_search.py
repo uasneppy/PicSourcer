@@ -44,6 +44,17 @@ _MIN_SEARCH_INTERVAL = 2.0
 _MATCH_RANK = {name.lower(): i for i, name in enumerate(MATCH_ORDER)}
 
 
+def fluffle_rank(match: str, platform: str, score: float | None):
+    match_rank = _MATCH_RANK.get(match.lower(), len(MATCH_ORDER))
+    platform_rank = PLATFORM_PRIORITY.get(_normalize_platform(platform), 99)
+    similarity = score if isinstance(score, (int, float)) else 0.0
+    return match_rank, platform_rank, -similarity
+
+
+def fluffle_display_name(platform: str) -> str:
+    return PLATFORM_DISPLAY_NAMES.get(_normalize_platform(platform)) or platform or "Source"
+
+
 @dataclass(frozen=True)
 class SearchResult:
     provider: str
@@ -123,7 +134,7 @@ class ImageSearcher:
 
             source_url = best["location"]
             platform = best.get("platform", "")
-            source_name = self._display_name(platform)
+            source_name = fluffle_display_name(platform)
             author_nickname = self._extract_credits(best, platform)
         except (AttributeError, TypeError, ValueError):
             return SearchResult("Fluffle", results, failure_reason="invalid_response")
@@ -143,11 +154,6 @@ class ImageSearcher:
                 "author_nickname": author_nickname,
             },
         )
-
-    def _display_name(self, platform: str) -> str:
-        """Human-readable platform name for captions (e.g. 'Fur Affinity')."""
-        norm = _normalize_platform(platform)
-        return PLATFORM_DISPLAY_NAMES.get(norm) or (platform or "Source")
 
     # ------------------------------------------------------------------ request
 
@@ -227,16 +233,9 @@ class ImageSearcher:
         if not candidates:
             return None
 
-        def sort_key(r: dict):
-            match_rank = _MATCH_RANK.get((r.get("match") or "").lower(), len(MATCH_ORDER))
-            platform_rank = PLATFORM_PRIORITY.get(
-                _normalize_platform(r.get("platform", "")), 99
-            )
-            score = r.get("score") or 0.0
-            return (match_rank, platform_rank, -score)
-
-        candidates.sort(key=sort_key)
-        return candidates[0]
+        return min(candidates, key=lambda r: fluffle_rank(
+            r["match"], r.get("platform") or "", r.get("score")
+        ))
 
     # -------------------------------------------------------------- credits/name
 

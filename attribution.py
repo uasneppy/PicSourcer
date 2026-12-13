@@ -16,7 +16,7 @@ import aiohttp
 from PIL import Image
 
 from config import ACCEPTED_MATCHES, DATA_DIR
-from image_search import ImageSearcher, SearchResult
+from image_search import ImageSearcher, SearchResult, fluffle_display_name, fluffle_rank
 from providers import Candidate, ProviderError, Providers, artist_names, fluffle_candidates, safe_url
 
 FALLBACKS = ("FuzzySearch", "SauceNAO", "e621 IQDB", "Google")
@@ -301,6 +301,16 @@ class AttributionPipeline:
                 return replace(item, evidence="verified_original")
         return trusted[0] if trusted else None
 
+    @staticmethod
+    def select_source_link(candidates):
+        eligible = [item for item in candidates
+                    if item.provider == "Fluffle" and item.match in ACCEPTED_MATCHES]
+        if not eligible:
+            return None
+        best = min(eligible, key=lambda item: fluffle_rank(item.match, item.platform, item.score))
+        return replace(best, artists=(), platform=fluffle_display_name(best.platform),
+                       evidence="source_link")
+
     async def collect(self, name, original, prepared):
         result = await self.lookup(name, original, prepared)
         candidates, failures = [], {}
@@ -338,6 +348,8 @@ class AttributionPipeline:
             if source := self.select(candidates):
                 # Verified decisions made by a human populate the cache.
                 return Outcome(source, candidates, failures, [])
+        if source := self.select_source_link(candidates):
+            return Outcome(source, candidates, failures, [])
         leads = await read_signature(original) if os.getenv("PICSOURCER_OCR") == "1" else []
         if self.store:
             handles = {identity(lead.lstrip("@")) for lead in leads if lead.startswith("@")}

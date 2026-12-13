@@ -20,6 +20,8 @@ def evaluate(candidate, row):
         return "unresolved", False
     original = {canonical_url(url) for url in row.get("original_urls", []) if safe_url(url)}
     is_original = canonical_url(candidate.url) in original
+    if candidate.evidence == "source_link":
+        return "source_link", is_original
     if not row.get("artists"):
         return "unlabeled", is_original
     correct = {identity(name) for name in candidate.artists} == {identity(name) for name in row["artists"]}
@@ -54,6 +56,8 @@ def summarize(records, monthly_images, base, price):
         "incorrect_automatic_credits": incorrect, "unlabeled_automatic_credits": unlabeled,
         "adjudicated_automatic_credits": adjudicated,
         "unresolved": outcomes.count("unresolved"),
+        "automatic_source_links_without_artist": outcomes.count("source_link"),
+        "automatic_source_link_rate": (len(records) - outcomes.count("unresolved")) / len(records),
         "correct_automatic_attribution_rate": correct / len(records),
         "images_with_correct_artist_candidate_rate": coverage / len(records),
         "verified_original_rate": sum(record["verified_original"] for record in records) / len(records),
@@ -84,7 +88,8 @@ def record(row, candidate, candidates, failure, elapsed):
         "seconds": elapsed, "failure": failure, "outcome": outcome, "verified_original": is_original,
         "any_correct_artist_candidate": any(evaluate(item, row)[0] == "correct" for item in candidates),
         "any_verified_original_candidate": any(canonical_url(item.url) in originals for item in candidates),
-        "automatic_credit": asdict(candidate) if candidate else None,
+        "automatic_credit": asdict(candidate) if candidate and outcome != "source_link" else None,
+        "source_link": asdict(candidate) if outcome == "source_link" else None,
         "candidates": [asdict(item) for item in candidates],
     }
 
@@ -136,8 +141,8 @@ async def benchmark(args, rows):
                     if name not in evidence:
                         await collect(name, image, None)
                     candidates, failures, elapsed = evidence[name]
-                records[name].append(record(row, pipeline.select(candidates), candidates,
-                                            format_failures(failures), elapsed))
+                selected = pipeline.select(candidates) or pipeline.select_source_link(candidates)
+                records[name].append(record(row, selected, candidates, format_failures(failures), elapsed))
     finally:
         if store:
             store.db.close()

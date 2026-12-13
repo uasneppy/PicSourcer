@@ -40,7 +40,7 @@ PicSourcer is a Telegram bot for channel owners who repost art and want to credi
 **🔍 Automatic sourcing**
 - Picks up new photos and image documents in the channels it monitors
 - Searches verified local matches first, then Fluffle, then any enabled fallback providers
-- Adds a bold, clickable artist credit under the existing caption
+- Adds a clickable artist credit or source link under the existing caption
 
 **🎯 Careful attribution**
 - Automatically credits an exact or independently corroborated match with trustworthy artist evidence, such as valid e621 artist tags or a registered artist’s publication
@@ -77,9 +77,9 @@ PicSourcer is a Telegram bot for channel owners who repost art and want to credi
 
 The bot checks verified Telegram file IDs and exact image fingerprints before making network requests. It searches Fluffle first, FuzzySearch and SauceNAO together when enabled, then e621 IQDB and optional Google Web Detection. Each stage stops once the accumulated evidence supports an automatic credit. Downloads are limited to 5 MB, and the image is encoded once as a JPEG for the providers.
 
-If automatic attribution is uncertain, the bot collects matching evidence for private review. It can use local OCR to look for signatures around image edges and compare perceptual hashes with previously verified images. A miss is retried after 24 hours and seven days. Manual edits cancel outstanding work for the post. To protect captions after a restart, a delayed result can go to review, and automation only edits posts whose original messages are still held by the running bot.
+If no provider can verify an artist, the bot can still append an accepted Fluffle match as a source link such as **on Bluesky**. If there is no usable source link, the bot collects matching evidence for private review. It can use local OCR to look for signatures around image edges and compare perceptual hashes with previously verified images. A miss is retried after 24 hours and seven days. Manual edits cancel outstanding work for the post. To protect captions after a restart, a delayed result can go to review, and automation only edits posts whose original messages are still held by the running bot.
 
-An edited caption retains its existing text and appends a bold source link such as **by ArtistName**.
+An edited caption retains its existing text and appends a bold source link such as **by ArtistName** or **on Fur Affinity**.
 
 ### Authentication and channel management
 
@@ -235,7 +235,7 @@ Settings are read from environment variables in [`config.py`](config.py). A `.en
 | `FLUFFLE_INCLUDE_NSFW` | – | `true` | Whether to include adult results. Only the value `true` (any letter case) turns it on. Most furry art and **all** Twitter/Bluesky results need it, because Fluffle marks every Twitter/Bluesky image as explicit. |
 | `FLUFFLE_LIMIT` | – | `32` | How many candidate results Fluffle returns. Values outside 8–32 are clamped to that range. |
 | `FLUFFLE_PLATFORMS` | – | *(empty = all)* | Comma-separated list of platforms to search. See [Supported platforms](#-supported-platforms). |
-| `FLUFFLE_ACCEPTED_MATCHES` | – | `exact,tossUp` | Fluffle confidence tiers allowed to contribute to automatic attribution. The current pipeline requires `exact` with sufficient artist evidence. Other tiers may still be shown in review. |
+| `FLUFFLE_ACCEPTED_MATCHES` | – | `exact,tossUp` | Fluffle confidence tiers eligible for automatic source links. Automatic artist credits from Fluffle also require `exact` and sufficient artist evidence. |
 | `FLUFFLE_TIMEOUT` | – | `30` | Timeout in seconds for each Fluffle request. |
 | `FLUFFLE_MAX_DIMENSION` | – | `2048` | Images are shrunk to this many pixels on the longest edge before upload. |
 
@@ -305,7 +305,7 @@ venv/bin/python benchmark.py sample.json \
   --report benchmark-results.json
 ```
 
-The benchmark has no Telegram connection. Each explicitly selected remote provider receives the sample images. Use the report to compare coverage, recoveries over Fluffle, original publication rates, incorrect automatic credits, failures and latency. It keeps unresolved and unlabeled images visible. The staged report uses production attribution logic, available artist account data in read-only mode, and the configured e621 metadata setting. It bypasses the image cache to measure providers. The 99% threshold uses a one-sided 95% lower confidence bound and remains unjudged until there are at least 100 adjudicated automatic credits and no unlabeled credits. Use `--price PROVIDER USD_PER_REQUEST FREE_MONTHLY_REQUESTS` and `--monthly-images` to add a cost estimate. For a paid last-resort provider, use the expected monthly fallback volume when estimating costs.
+The benchmark has no Telegram connection. Each explicitly selected remote provider receives the sample images. Use the report to compare coverage, recoveries over Fluffle, original publication rates, incorrect automatic credits, failures and latency. It reports source links without artist names separately from artist credits and keeps unresolved and unlabeled images visible. The staged report uses production attribution logic, available artist account data in read-only mode, and the configured e621 metadata setting. It bypasses the image cache to measure providers. The 99% threshold uses a one-sided 95% lower confidence bound and remains unjudged until there are at least 100 adjudicated automatic credits and no unlabeled credits. Use `--price PROVIDER USD_PER_REQUEST FREE_MONTHLY_REQUESTS` and `--monthly-images` to add a cost estimate. For a paid last-resort provider, use the expected monthly fallback volume when estimating costs.
 
 To compare FuzzySearch’s local index, use the [official CLI](https://github.com/Syfaro/fuzzysearch-cli) with its downloaded database and the same sample:
 

@@ -358,7 +358,10 @@ class SourceBot:
         for provider, reason in outcome.failures.items():
             logger.warning("%s search failed for %s (%s)", provider, post_id, reason)
         if outcome.source is None:
-            logger.info("No verified source for %s (%s candidates)", post_id, len(outcome.candidates))
+            logger.info("No usable source for %s (%s candidates)", post_id, len(outcome.candidates))
+        elif outcome.source.evidence == "source_link":
+            logger.info("Selected a %s source link without an artist credit for %s",
+                        outcome.source.platform, post_id)
 
     async def notify_review(self, bot, post_id):
         if ADMIN_ID is None or self.review_chat != str(ADMIN_ID):
