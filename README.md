@@ -263,6 +263,19 @@ Settings are read from environment variables in [`config.py`](config.py). A `.en
 | `$DATA_DIR/logs/bot.log` | Rotating log (1 MB per file, 5 backups), also printed to the console |
 | `$DATA_DIR/attribution.sqlite3` | Verified sources, artist accounts, pending reviews, and retry times |
 
+### Diagnostic logs
+
+Set `LOG_LEVEL=DEBUG` to trace an image from its Telegram post ID through download, provider requests, and caption updates. Debug logs include HTTP statuses, request and rate-limit wait times, result counts by match tier, attribution decisions, OCR outcomes, and delayed retry state. Provider URLs, raw response bodies, and credentials are omitted from these diagnostics.
+
+For Docker Compose, set `LOG_LEVEL: DEBUG` under the bot service's `environment:` if it currently sets `INFO` there. That setting takes precedence over `.env`. Recreate the bot container and collect its logs:
+
+```sh
+docker compose up -d --force-recreate bot
+docker compose logs --since 30m --no-color bot > picsourcer-debug.txt
+```
+
+Use a few fresh posts to capture failures. The logs include channel and post IDs, so redact those if the channel is private.
+
 ### Optional providers and review
 
 `PICSOURCER_PROVIDERS` is a comma-separated opt-in list. Leave it empty for Fluffle-only network search. Enable only services whose upload and account terms you accept.

@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from urllib.parse import urlsplit
 
@@ -17,6 +18,7 @@ from PIL import Image
 
 from config import ACCEPTED_MATCHES, DATA_DIR
 from image_search import ImageSearcher, SearchResult, fluffle_display_name, fluffle_rank
+from logger import error_details, logger
 from providers import Candidate, ProviderError, Providers, artist_names, fluffle_candidates, safe_url
 
 FALLBACKS = ("FuzzySearch", "SauceNAO", "e621 IQDB", "Google")
@@ -161,6 +163,9 @@ class AttributionStore:
                 INSERT OR IGNORE INTO jobs (post_id, file_id, unique_id, created, due, evidence)
                 VALUES (?, ?, ?, ?, ?, ?)
             """, (post_id, file_id, unique_id, now, due, evidence))
+        if cursor.rowcount == 1:
+            logger.debug("Saved job post=%s state=%s due_epoch=%s", post_id,
+                         "review" if evidence else "retry", due)
         return cursor.rowcount == 1 and evidence is not None
 
     def remove(self, post_id):
@@ -199,6 +204,9 @@ class AttributionStore:
                 UPDATE jobs SET attempt=?, due=?, evidence=?
                 WHERE post_id=? AND created=? AND attempt=? AND due IS NOT NULL
             """, (attempt, due, evidence, job["post_id"], job["created"], job["attempt"]))
+        if cursor.rowcount == 1:
+            logger.debug("Retry completed post=%s attempt=%s review=%s next_due_epoch=%s retryable=%s",
+                         job["post_id"], attempt, evidence is not None, due, retryable)
         return cursor.rowcount == 1 and evidence is not None
 
     def review(self, post_id):
@@ -282,9 +290,12 @@ class AttributionPipeline:
         ]
         trusted.extend(corroborated)
         if any(names(item) is None for item in (*exact, *trusted)):
+            logger.debug("Artist decision deferred reason=ambiguous_alias exact_candidates=%s", len(exact))
             return None
         proposed = [*trusted, *exact]
         if proposed and any(not same_artists(proposed[0], item) for item in proposed[1:]):
+            logger.debug("Artist decision deferred reason=conflicting_artist_sets exact_candidates=%s",
+                         len(exact))
             return None
         for item in trusted:
             original_urls = (*item.original_urls, *(
@@ -299,6 +310,9 @@ class AttributionPipeline:
         for item in exact:
             if self.store and self.store.verified_original(item.url, item.artists):
                 return replace(item, evidence="verified_original")
+        if not trusted:
+            logger.debug("Artist decision deferred reason=insufficient_artist_evidence "
+                         "eligible_candidates=%s exact_with_artist=%s", len(eligible), len(exact))
         return trusted[0] if trusted else None
 
     @staticmethod
@@ -312,6 +326,7 @@ class AttributionPipeline:
                        evidence="source_link")
 
     async def collect(self, name, original, prepared):
+        started = time.monotonic()
         result = await self.lookup(name, original, prepared)
         candidates, failures = [], {}
         if result.failure_reason:
@@ -321,26 +336,38 @@ class AttributionPipeline:
                     and (candidate.provider != "Fluffle" or candidate.match in ACCEPTED_MATCHES)):
                 try:
                     candidate = await self.enrich(candidate)
-                except (ProviderError, aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError):
+                except (ProviderError, aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError) as error:
+                    reason = str(error) if isinstance(error, ProviderError) else error_details(error)
+                    logger.debug("e621 metadata lookup failed (%s)", reason)
                     failures["e621 metadata"] = "metadata_unavailable"
             candidates.append(candidate)
+        tiers = ("exact", "tossup", "alternative", "unlikely", "hash_match", "high_similarity",
+                 "similar", "iqdb_review", "full_image")
+        counts = Counter(item.match if item.match in tiers else "other" for item in candidates)
+        logger.debug("%s results candidates=%s tiers=%s failures=%s elapsed_seconds=%.3f",
+                     name, len(candidates), dict(counts), failures, time.monotonic() - started)
         return candidates, failures
 
     async def search(self, original, unique_id=None, *, dry_run=False, collect=None):
         digest = hashlib.sha256(original).hexdigest()
         if not dry_run and self.store and (known := self.store.known(digest=digest)):
             self.store.remember(digest, perceptual_hash(original), known, unique_id)
+            logger.debug("Verified attribution cache hit by image fingerprint")
             return Outcome(known, [], {}, [])
         candidates, failures = [], {}
         try:
             prepared = await asyncio.to_thread(self.fluffle._prepare_image, original)
-        except (OSError, ValueError, Image.DecompressionBombError):
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
+            logger.debug("Image preparation failed (%s)", error_details(error))
             return Outcome(None, [], {"image": "invalid_image"}, [])
+        logger.debug("Image prepared original_bytes=%s search_bytes=%s dry_run=%s",
+                     len(original), len(prepared), dry_run)
         collect = collect or self.collect
         for stage in SEARCH_STAGES:
             names = [name for name in stage if name == "Fluffle" or name.casefold() in self.providers.enabled]
             if not names:
                 continue
+            logger.debug("Starting provider stage providers=%s", ", ".join(names))
             results = await asyncio.gather(*(collect(name, original, prepared) for name in names))
             for found, errors in results:
                 candidates.extend(found)
@@ -367,6 +394,7 @@ class AttributionPipeline:
 async def read_signature(image):
     executable = shutil.which("tesseract")
     if not executable:
+        logger.debug("OCR skipped reason=tesseract_unavailable")
         return []
     try:
         payload = await asyncio.to_thread(edge_image, image)
@@ -377,7 +405,8 @@ async def read_signature(image):
             executable, "stdin", "stdout", "--psm", "11",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
-    except OSError:
+    except OSError as error:
+        logger.debug("OCR process could not start (%s)", error_details(error))
         return []
     try:
         output, _ = await asyncio.wait_for(process.communicate(payload), 15)
@@ -387,11 +416,15 @@ async def read_signature(image):
         await process.wait()
         if asyncio.current_task().cancelling():
             raise
+        logger.debug("OCR timed out after 15 seconds")
         return []
     if process.returncode:
+        logger.debug("OCR failed exit_code=%s", process.returncode)
         return []
-    return list(dict.fromkeys(re.findall(r"https?://[^\s]+|@[\w.\-]{2,}",
+    leads = list(dict.fromkeys(re.findall(r"https?://[^\s]+|@[\w.\-]{2,}",
                                          output.decode(errors="replace"))))[:20]
+    logger.debug("OCR completed leads=%s", len(leads))
+    return leads
 
 
 def edge_image(data):

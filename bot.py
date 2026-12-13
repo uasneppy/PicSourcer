@@ -28,11 +28,11 @@ from config import (
     get_monitored_channels,
     write_json_atomic,
 )
-from attribution import AttributionPipeline, AttributionStore, Outcome, perceptual_hash, source_dict
+from attribution import FALLBACKS, AttributionPipeline, AttributionStore, Outcome, perceptual_hash, source_dict
 from image_search import ImageSearcher
 from providers import Candidate, Providers, artist_names, safe_url
 from utils import ImageDownloadError, download_image
-from logger import logger
+from logger import error_details, logger, post_context
 
 EDITED_POSTS_FILE = DATA_DIR / 'edited_posts.json'
 
@@ -174,7 +174,7 @@ class SourceBot:
                     "2. The bot is an admin in the channel\n"
                     "3. The channel ID is correct"
                 )
-            logger.error(f"Error adding channel {channel_id}: {str(e)}")
+            logger.error("Error adding channel %s (%s)", channel_id, error_details(e))
 
     async def list_channels(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle the /list_channels command"""
@@ -192,7 +192,7 @@ class SourceBot:
                 channel_name = self.escape_markdown_v2(channel_name)
                 message += f"📺 *{channel_name}*\n   ID: `{channel}`\n   Status: {status}\n\n"
             except Exception as e:
-                logger.error(f"Failed to get info for channel {channel}: {str(e)}")
+                logger.error("Failed to get info for channel %s (%s)", channel, error_details(e))
                 status = "🔴 Stopped" if channel in self.stopped_channels else "🟢 Active"
                 message += f"📺 *Unknown Channel*\n   ID: `{channel}`\n   Status: {status}\n\n"
 
@@ -201,17 +201,21 @@ class SourceBot:
     async def handle_channel_post(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle new channel posts"""
         active_post = None
+        message = update.channel_post
+        if not message:
+            return
+
+        channel_id = str(message.chat_id)
+        post_id = f"{channel_id}:{message.message_id}"
+        log_context = post_context.set(post_id)
+        started = time.monotonic()
         try:
             if self.is_paused:
                 logger.debug("Skipping post processing - bot is paused")
                 return
 
-            message = update.channel_post
-            if not message:
-                return
-
-            channel_id = str(message.chat_id)
             if channel_id in self.stopped_channels:
+                logger.debug("Skipping post processing - channel is stopped")
                 return
 
             if self.start_time and message.date and message.date.timestamp() < self.start_time:
@@ -222,15 +226,18 @@ class SourceBot:
                 logger.debug(f"Channel {channel_id} is not in monitored list")
                 return
 
-            post_id = f"{channel_id}:{message.message_id}"
             if post_id in self.edited_posts or post_id in self.active_posts:
+                logger.debug("Skipping already edited or in-progress post")
                 return
             self.active_posts.add(post_id)
             active_post = post_id
 
             attachment = self.attachment(message)
             if attachment is None:
+                logger.debug("Skipping post without a supported image attachment")
                 return
+            logger.debug("Processing attachment type=%s reported_bytes=%s",
+                         "photo" if message.photo else "document", attachment.file_size)
             revision = self.channel_revisions.get(channel_id, 0)
 
             if not await self.has_edit_permission(context.bot, channel_id):
@@ -240,6 +247,8 @@ class SourceBot:
 
             self.attributions.record_post(post_id, attachment.file_id, attachment.file_unique_id)
             candidate = self.attributions.known(unique_id=attachment.file_unique_id)
+            if candidate:
+                logger.debug("Verified attribution cache hit by Telegram file identity")
             outcome = Outcome(candidate, [], {}, [])
             if candidate is None:
                 try:
@@ -275,19 +284,25 @@ class SourceBot:
             if notify:
                 await self.notify_review(context.bot, post_id)
 
-        except Exception:
-            logger.exception("Error handling channel post")
+        except Exception as error:
+            logger.error("Error handling channel post (%s)", error_details(error))
         finally:
             if active_post:
                 self.active_posts.discard(active_post)
+            logger.debug("Post processing finished elapsed_seconds=%.3f", time.monotonic() - started)
+            post_context.reset(log_context)
 
     @staticmethod
     async def has_edit_permission(bot, channel_id):
+        started = time.monotonic()
         try:
             member = await bot.get_chat_member(chat_id=channel_id, user_id=bot.id)
-            return bool(getattr(member, "can_edit_messages", False))
+            allowed = bool(getattr(member, "can_edit_messages", False))
+            logger.debug("Telegram edit permission channel=%s allowed=%s elapsed_seconds=%.3f",
+                         channel_id, allowed, time.monotonic() - started)
+            return allowed
         except Exception as error:
-            logger.warning("Could not check bot permissions in %s (%s)", channel_id, type(error).__name__)
+            logger.warning("Could not check bot permissions in %s (%s)", channel_id, error_details(error))
             return False
 
     async def apply_source(self, message, bot, source, post_id, revision):
@@ -320,6 +335,8 @@ class SourceBot:
         if not self.can_update_post(post_id, revision):
             return "blocked"
 
+        started = time.monotonic()
+        logger.debug("Submitting Telegram caption edit characters=%s entities=%s", len(caption), len(entities))
         try:
             await bot.edit_message_caption(
                 chat_id=message.chat_id, message_id=message.message_id,
@@ -328,16 +345,18 @@ class SourceBot:
             )
         except BadRequest as error:
             if "message is not modified" not in str(error).lower():
-                logger.warning("Telegram rejected caption update for %s", post_id)
+                logger.warning("Telegram rejected caption update for %s after %.3fs (%s)",
+                               post_id, time.monotonic() - started, error_details(error))
                 return "failed"
         except Exception as error:
-            logger.warning("Caption update failed for %s (%s)", post_id, type(error).__name__)
+            logger.warning("Caption update failed for %s after %.3fs (%s)",
+                           post_id, time.monotonic() - started, error_details(error))
             return "failed"
 
         self._mark_edited(post_id)
         self.attributions.remove(post_id)
         self.review_messages.pop(post_id, None)
-        logger.info("Updated attribution for %s", post_id)
+        logger.info("Updated attribution for %s edit_seconds=%.3f", post_id, time.monotonic() - started)
         return "updated"
 
     async def remember_manual_edit(self, update, context):
@@ -346,6 +365,7 @@ class SourceBot:
         if not is_monitored_channel(channel_id):
             return
         post_id = f"{channel_id}:{message.message_id}"
+        logger.debug("Observed Telegram edit for %s; invalidating pending caption changes", post_id)
         # Record the observed revision immediately, including during a pending API call.
         self.edited_posts.add(post_id)
         self.attributions.refresh_post_image(post_id, self.attachment(message))
@@ -365,6 +385,7 @@ class SourceBot:
 
     async def notify_review(self, bot, post_id):
         if ADMIN_ID is None or self.review_chat != str(ADMIN_ID):
+            logger.debug("Review notification skipped reason=review_chat_not_configured_for_admin")
             return
         try:
             await bot.send_message(ADMIN_ID,
@@ -470,7 +491,11 @@ class SourceBot:
                 channel for channel in get_monitored_channels() if channel not in self.stopped_channels
             ]
             for job in self.attributions.due_jobs(eligible):
-                await self.retry_job(application.bot, job)
+                log_context = post_context.set(job["post_id"])
+                try:
+                    await self.retry_job(application.bot, job)
+                finally:
+                    post_context.reset(log_context)
             await asyncio.sleep(60)
 
     async def retry_job(self, bot, job):
@@ -481,6 +506,7 @@ class SourceBot:
                 or self.attributions.job(post_id) != job):
             return
         retryable = True
+        logger.debug("Starting delayed retry attempt=%s", job["attempt"] + 1)
         try:
             image = await download_image(job["file_id"], bot)
             outcome = await self.search_pipeline.search(image, job["unique_id"])
@@ -488,8 +514,8 @@ class SourceBot:
         except ImageDownloadError as error:
             outcome = Outcome(None, [], {"Telegram": str(error)}, [])
             retryable = error.retryable
-        except Exception:
-            logger.exception("Retry failed for %s", post_id)
+        except Exception as error:
+            logger.error("Retry failed for %s (%s)", post_id, error_details(error))
             outcome = Outcome(None, [], {"retry": "failed"}, [])
         self.log_search(post_id, outcome)
 
@@ -631,7 +657,7 @@ class SourceBot:
 
     async def error_handler(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle errors in the telegram-python-bot library"""
-        logger.error(f"Exception while handling an update: {context.error}")
+        logger.error("Exception while handling an update (%s)", error_details(context.error))
 
 
     def escape_markdown_v2(self, text):
@@ -671,7 +697,14 @@ class SourceBot:
         try:
             self.application = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(self.start_retries).build()
             self.start_time = time.time()
-            logger.info(f"Bot starting at timestamp: {self.start_time}")
+            enabled = [name for name in (*FALLBACKS, "e621 metadata")
+                       if name.casefold() in self.providers.enabled]
+            logger.info("Bot starting at timestamp: %s; providers=%s OCR=%s admin_configured=%s "
+                        "review_notifications=%s monitored_channels=%s",
+                        self.start_time, ", ".join(["Fluffle", *enabled]),
+                        os.getenv("PICSOURCER_OCR") == "1", ADMIN_ID is not None,
+                        ADMIN_ID is not None and self.review_chat == str(ADMIN_ID),
+                        len(get_monitored_channels()))
 
             self.register_admin_commands(self.application)
             self.application.add_handler(MessageHandler(
@@ -696,7 +729,7 @@ class SourceBot:
             )
 
         except Exception as e:
-            logger.error(f"Critical error: {str(e)}", exc_info=True)
+            logger.error("Critical startup error (%s)", error_details(e))
             sys.exit(1)
         finally:
             try:

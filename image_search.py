@@ -21,7 +21,7 @@ from config import (
     PLATFORM_DISPLAY_NAMES,
     META_ARTIST_TAGS,
 )
-from logger import logger
+from logger import error_details, logger
 
 
 def _normalize_platform(platform: str) -> str:
@@ -113,11 +113,15 @@ class ImageSearcher:
         except (OSError, ValueError):
             return SearchResult("Fluffle", [], failure_reason="invalid_image")
 
+        loop = asyncio.get_running_loop()
+        queued = loop.time()
         async with self._lock:
-            now = asyncio.get_running_loop().time()
-            gap = now - self._last_search_time
-            if gap < _MIN_SEARCH_INTERVAL:
-                await asyncio.sleep(_MIN_SEARCH_INTERVAL - gap)
+            now = loop.time()
+            wait = max(0, _MIN_SEARCH_INTERVAL - (now - self._last_search_time))
+            logger.debug("Fluffle request queued queue_seconds=%.3f rate_wait_seconds=%.3f",
+                         now - queued, wait)
+            if wait:
+                await asyncio.sleep(wait)
 
             try:
                 results = await self._query_fluffle(payload)
@@ -130,20 +134,21 @@ class ImageSearcher:
         try:
             best = self._select_best_result(results)
             if not best:
+                logger.debug("Fluffle has no candidate in the configured match tiers")
                 return SearchResult("Fluffle", results)
 
             source_url = best["location"]
             platform = best.get("platform", "")
             source_name = fluffle_display_name(platform)
             author_nickname = self._extract_credits(best, platform)
-        except (AttributeError, TypeError, ValueError):
+        except (AttributeError, TypeError, ValueError) as error:
+            logger.debug("Fluffle result parsing failed (%s)", error_details(error))
             return SearchResult("Fluffle", results, failure_reason="invalid_response")
 
-        logger.info(
-            f"Fluffle match: {source_name} (match={best.get('match')}, "
-            f"score={best.get('score')}) -> {source_url}"
-            + (f" by {author_nickname}" if author_nickname else "")
-        )
+        score = best.get("score")
+        logger.info("Fluffle selected candidate match=%s score=%s has_credit=%s",
+                    best["match"].lower(), score if isinstance(score, (int, float)) else None,
+                    bool(author_nickname))
 
         return SearchResult(
             "Fluffle",
@@ -163,6 +168,7 @@ class ImageSearcher:
         backoff = 2.0
 
         for attempt in range(1, max_attempts + 1):
+            started = asyncio.get_running_loop().time()
             try:
                 form = aiohttp.FormData()
                 form.add_field(
@@ -185,25 +191,31 @@ class ImageSearcher:
                 async with session.post(
                     FLUFFLE_API_URL, data=form, timeout=timeout
                 ) as resp:
+                    logger.debug("Fluffle HTTP response attempt=%s status=%s headers_seconds=%.3f "
+                                 "content_length=%s", attempt, resp.status,
+                                 asyncio.get_running_loop().time() - started, resp.content_length)
                     if resp.status == 200:
                         try:
                             response = await resp.json()
                         except (aiohttp.ContentTypeError, ValueError) as error:
-                            raise FluffleSearchError("invalid_response") from error
+                            logger.debug("Fluffle response decoding failed (%s)", error_details(error))
+                            raise FluffleSearchError("invalid_json") from error
 
                         results = response.get("results") if isinstance(response, dict) else None
                         if not isinstance(results, list) or any(
                             not isinstance(result, dict) for result in results
                         ):
-                            raise FluffleSearchError("invalid_response")
+                            raise FluffleSearchError("missing_or_invalid_results_array")
                         return results
 
                     failure_reason = f"http_{resp.status}"
                     if resp.status not in (429, 500, 503):
                         raise FluffleSearchError(failure_reason)
-            except asyncio.TimeoutError:
+            except asyncio.TimeoutError as error:
+                logger.debug("Fluffle request timed out (%s)", error_details(error))
                 failure_reason = "timeout"
-            except aiohttp.ClientError:
+            except aiohttp.ClientError as error:
+                logger.debug("Fluffle network request failed (%s)", error_details(error))
                 failure_reason = "network_error"
 
             logger.warning(

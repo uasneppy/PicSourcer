@@ -12,6 +12,7 @@ import aiohttp
 
 from config import FLUFFLE_USER_AGENT, META_ARTIST_TAGS
 from image_search import SearchResult
+from logger import error_details, logger
 
 
 @dataclass(frozen=True)
@@ -83,23 +84,44 @@ class Providers:
             await self.session.close()
 
     async def json(self, provider, method, url, **kwargs):
+        loop = asyncio.get_running_loop()
+        queued = loop.time()
         async with self.locks[provider]:
-            loop = asyncio.get_running_loop()
-            await asyncio.sleep(max(0, self.next_request.get(provider, 0) - loop.time()))
+            wait = max(0, self.next_request.get(provider, 0) - loop.time())
+            logger.debug("%s request queued method=%s queue_seconds=%.3f rate_wait_seconds=%.3f",
+                         provider, method, loop.time() - queued, wait)
+            await asyncio.sleep(wait)
             if self.session is None:
                 self.session = aiohttp.ClientSession(
                     trust_env=True, timeout=aiohttp.ClientTimeout(total=35),
                     headers={"User-Agent": FLUFFLE_USER_AGENT},
                 )
+            started = loop.time()
             try:
                 async with self.session.request(method, url, allow_redirects=False, **kwargs) as response:
+                    retry_after = response.headers.get("Retry-After", "")
+                    retry_seconds = int(retry_after) if retry_after.isdecimal() else None
+                    logger.debug(
+                        "%s HTTP response status=%s headers_seconds=%.3f "
+                        "json_content_type=%s content_length=%s retry_after_seconds=%s",
+                        provider, response.status, loop.time() - started,
+                        response.content_type == "application/json", response.content_length, retry_seconds,
+                    )
                     if response.status != 200:
-                        retry_after = response.headers.get("Retry-After", "")
-                        if response.status == 429 and retry_after.isdecimal():
-                            self.next_request[provider] = loop.time() + int(retry_after)
+                        if response.status == 429:
+                            logger.warning("%s rate limited (HTTP 429, retry_after_seconds=%s)",
+                                           provider, retry_seconds)
+                            if retry_seconds is not None:
+                                self.next_request[provider] = loop.time() + retry_seconds
                         raise ProviderError(f"http_{response.status}")
-                    return await response.json(content_type=None)
+                    try:
+                        return await response.json(content_type=None)
+                    except (ValueError, LookupError) as error:
+                        logger.debug("%s response decoding failed (%s)", provider, error_details(error))
+                        raise ProviderError("invalid_json") from error
             finally:
+                logger.debug("%s request finished request_seconds=%.3f total_wait_and_request_seconds=%.3f",
+                             provider, loop.time() - started, loop.time() - queued)
                 self.next_request[provider] = max(self.next_request.get(provider, 0),
                                                   loop.time() + self.intervals[provider])
 
@@ -124,13 +146,27 @@ class Providers:
                                data=self.upload("image", image))
         digest = hashlib.sha256(original).hexdigest()
         results = []
-        for row in data["matches"]:
+        if not isinstance(data, dict) or not isinstance(data.get("matches"), list):
+            logger.debug("FuzzySearch expected an object with a matches array, received type=%s",
+                         type(data).__name__)
+            raise ProviderError("missing_or_invalid_matches_array")
+        logger.debug("FuzzySearch response matches=%s", len(data["matches"]))
+        for index, row in enumerate(data["matches"]):
+            if not isinstance(row, dict) or not isinstance(row.get("site"), str):
+                logger.debug("FuzzySearch match row=%s has a missing or invalid site field", index)
+                raise ProviderError("invalid_match_site")
             site = row["site"]
             url = row.get("url")
-            if site == "e621":
-                url = f"https://e621.net/posts/{int(row['site_id'])}"
-            elif site == "FurAffinity":
-                url = f"https://www.furaffinity.net/view/{int(row['site_id'])}/"
+            if site in {"e621", "FurAffinity"}:
+                try:
+                    site_id = int(row["site_id"])
+                except (KeyError, ValueError, TypeError) as error:
+                    logger.debug("FuzzySearch match row=%s has a missing or invalid site_id", index)
+                    raise ProviderError("invalid_match_site_id") from error
+                if site == "e621":
+                    url = f"https://e621.net/posts/{site_id}"
+                else:
+                    url = f"https://www.furaffinity.net/view/{site_id}/"
             elif site == "Twitter":
                 continue  # The indexed URL can be a media URL rather than a publication.
             if safe_url(url):
@@ -207,11 +243,14 @@ class Providers:
             return SearchResult(name, await handlers[name](original, image))
         except ProviderError as error:
             reason = str(error)
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as error:
+            logger.debug("%s request timed out (%s)", name, error_details(error))
             reason = "timeout"
-        except aiohttp.ClientError:
+        except aiohttp.ClientError as error:
+            logger.debug("%s network request failed (%s)", name, error_details(error))
             reason = "network_error"
-        except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+            logger.debug("%s response parsing failed (%s)", name, error_details(error))
             reason = "invalid_response"
         return SearchResult(name, [], failure_reason=reason)
 
