@@ -1,0 +1,82 @@
+{
+  "header": {
+    "user_id": "1",
+    "account_type": "1",
+    "short_limit": "4",
+    "long_limit": "100",
+    "long_remaining": 97,
+    "short_remaining": 3,
+    "status": 1,
+    "results_requested": "16",
+    "search_depth": "128",
+    "minimum_similarity": 54.84,
+    "results_returned": 5
+  },
+  "results": [
+    {
+      "header": {
+        "similarity": "97.12",
+        "index_id": 29,
+        "index_name": "Index #29: e621.net - x.jpg",
+        "dupes": 0,
+        "hidden": 0
+      },
+      "data": {
+        "ext_urls": [
+          "https://e621.net/post/show/1234"
+        ],
+        "e621_id": 1234,
+        "creator": [
+          "foo"
+        ],
+        "material": "",
+        "characters": "",
+        "source": ""
+      }
+    },
+    {
+      "header": {
+        "similarity": "88.40",
+        "index_id": 40,
+        "index_name": "Index #40: FurAffinity - y.jpg"
+      },
+      "data": {
+        "ext_urls": [
+          "https://www.furaffinity.net/view/555"
+        ],
+        "title": "t",
+        "fa_id": 555,
+        "author_name": "Foo",
+        "author_url": "https://www.furaffinity.net/user/foo"
+      }
+    },
+    {
+      "header": {
+        "similarity": "not-a-number"
+      },
+      "data": {
+        "ext_urls": [
+          "https://example.com/a"
+        ]
+      }
+    },
+    {
+      "header": {
+        "similarity": "60.00"
+      },
+      "data": null
+    },
+    {
+      "header": {
+        "similarity": "31.50",
+        "index_id": 5
+      },
+      "data": {
+        "ext_urls": [
+          "https://www.pixiv.net/artworks/1"
+        ],
+        "member_name": "noise"
+      }
+    }
+  ]
+}

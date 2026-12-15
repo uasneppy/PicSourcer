@@ -1,0 +1,59 @@
+[
+  {
+    "site": "e621",
+    "site_id": 4321,
+    "url": "https://static1.e621.net/data/aa/bb/x.png",
+    "artists": [
+      "foo_(artist)",
+      "unknown_artist"
+    ],
+    "distance": 0,
+    "hash": 123,
+    "sha256": "59565ce803813f13cf92e2178ffbe220deccc2baf6d3ea4fdb67688c545f1579",
+    "site_info": {
+      "sources": [
+        "https://twitter.com/foo/status/1",
+        "https://e621.net/post/show/4321",
+        "javascript:x"
+      ]
+    }
+  },
+  {
+    "site": null,
+    "site_id": 1,
+    "url": "https://example.com/a"
+  },
+  {
+    "site": "e621",
+    "site_id": "1e999",
+    "url": "https://example.com/b"
+  },
+  {
+    "site": "FurAffinity",
+    "site_id": 777,
+    "url": "https://d.furaffinity.net/art/x.png",
+    "artists": [
+      "Foo"
+    ],
+    "distance": 3,
+    "site_info": [
+      "bad"
+    ]
+  },
+  {
+    "site": "Twitter",
+    "site_id": "9",
+    "url": "https://pbs.twimg.com/media/x.jpg"
+  },
+  {
+    "site": "Weasyl",
+    "site_id": 5,
+    "url": "https://www.weasyl.com/~foo/submissions/5/x",
+    "artists": [
+      "foo"
+    ],
+    "distance": 1,
+    "site_info": "nope"
+  },
+  "garbage"
+]

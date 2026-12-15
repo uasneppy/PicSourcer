@@ -1,0 +1,97 @@
+{
+  "original": "original-image-bytes",
+  "rows": [
+    {
+      "hash": "aGFzaA==",
+      "post_id": 1000000,
+      "score": 97.5,
+      "post": {
+        "id": 1000000,
+        "files": {
+          "meta": {
+            "md5": "32580F631A1D597F911CC99548951C6B",
+            "width": 1200,
+            "height": 900
+          }
+        },
+        "tags": [
+          "conditional_dnp",
+          "foo_(artist)",
+          "canine",
+          "solo"
+        ],
+        "flags": {
+          "deleted": false
+        },
+        "rating": "s"
+      }
+    },
+    {
+      "hash": "aGFzaA==",
+      "post_id": 1000001,
+      "score": 91.0,
+      "post": {
+        "id": 1000001,
+        "files": {
+          "meta": {
+            "md5": "00000000000000000000000000000000"
+          }
+        },
+        "tags": [
+          "bar_(artist)"
+        ],
+        "flags": {
+          "deleted": false
+        }
+      }
+    },
+    {
+      "hash": "aGFzaA==",
+      "post_id": 1000002,
+      "score": 60.25,
+      "post": {
+        "id": 1000002,
+        "files": {
+          "meta": {
+            "md5": "11111111111111111111111111111111"
+          }
+        },
+        "tags": [],
+        "flags": {
+          "deleted": false
+        }
+      }
+    },
+    {
+      "hash": "aGFzaA==",
+      "post_id": 1000003,
+      "score": 99.0,
+      "post": {
+        "id": 1000003,
+        "files": {
+          "meta": {
+            "md5": "32580f631a1d597f911cc99548951c6b"
+          }
+        },
+        "tags": [],
+        "flags": {
+          "deleted": true
+        }
+      }
+    },
+    {
+      "hash": "aGFzaA==",
+      "score": 95
+    },
+    "not-a-row",
+    {
+      "hash": "aGFzaA==",
+      "post_id": null,
+      "score": 80,
+      "post": {
+        "id": 1000004,
+        "tags": []
+      }
+    }
+  ]
+}

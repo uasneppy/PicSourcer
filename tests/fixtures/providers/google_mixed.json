@@ -1,0 +1,33 @@
+{
+  "responses": [
+    {
+      "webDetection": {
+        "pagesWithMatchingImages": [
+          {
+            "url": "https://e621.net/posts/42?q=foo",
+            "fullMatchingImages": [
+              {
+                "url": "https://static1.e621.net/x.png"
+              }
+            ]
+          },
+          "bad-row",
+          {
+            "url": "https://www.e621.net/post/show/42"
+          },
+          {
+            "url": "http://insecure.example/page"
+          },
+          {
+            "url": "https://example.org/gallery",
+            "partialMatchingImages": [
+              {
+                "url": "https://example.org/x.png"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

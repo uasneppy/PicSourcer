@@ -49,7 +49,7 @@ PicSourcer is a Telegram bot for channel owners who repost art and want to credi
 
 **🤝 Leaves your edits alone**
 - Ignores posts published before the bot started
-- Records sourced posts in `edited_posts.json` to avoid applying a second credit
+- Records sourced posts in the SQLite database (`attribution.sqlite3`) to avoid applying a second credit; an existing `edited_posts.json` is imported once
 - Skips a caption update when the bot has already received a manual edit for that post
 - If no confident match is found, the post is left unchanged
 
@@ -75,9 +75,9 @@ PicSourcer is a Telegram bot for channel owners who repost art and want to credi
 
 ### The sourcing pipeline
 
-The bot checks verified Telegram file IDs and exact image fingerprints before making network requests. It searches Fluffle first, FuzzySearch and SauceNAO together when enabled, then e621 IQDB and optional Google Web Detection. Each stage stops once the accumulated evidence supports an automatic credit. Downloads are limited to 5 MB, and the image is encoded once as a JPEG for the providers.
+The bot checks verified Telegram file IDs and exact image fingerprints before making network requests. It searches Fluffle first, FuzzySearch and SauceNAO together when enabled, then e621 IQDB and optional Google Web Detection. Each stage stops once the accumulated evidence supports an automatic credit. Downloads are limited to 20 MB (the Bot API limit) and 40 megapixels (`PICSOURCER_MAX_IMAGE_PIXELS`), and the image is encoded once as a JPEG for the providers. Posts that can never be searched (too large, not a readable image) are recorded as skipped.
 
-If no provider can verify an artist, the bot can still append an accepted Fluffle match as a source link such as **on Bluesky**. If there is no usable source link, the bot collects matching evidence for private review. It can use local OCR to look for signatures around image edges and compare perceptual hashes with previously verified images. A miss is retried after 24 hours and seven days. Manual edits cancel outstanding work for the post. To protect captions after a restart, a delayed result can go to review, and automation only edits posts whose original messages are still held by the running bot.
+If no provider can verify an artist, the bot can still append a Fluffle `exact` match as a source link such as **on Bluesky**. A `tossUp` match is only linked when another provider matched the same post; otherwise it goes to review. Links are only published for allowlisted hosts (e621/e926, Fur Affinity, X/Twitter, Bluesky, DeviantArt, Inkbunny, Weasyl, Furry Network, pixiv, SoFurry). If there is no usable source link, the bot collects matching evidence for private review. It can use local OCR to look for signatures around image edges and compare perceptual hashes with previously verified images. A miss is retried after 24 hours and seven days. Weak leads (OCR handles, similar verified images, Google full-image pages, IQDB near matches, an unconfirmed `tossUp`) are kept and merged across those retries, and a post that still has any lead when the retries run out goes to review with a notification. A transient remote failure (timeout, network error, HTTP 408/429/5xx, Telegram error) is retried after 2, 5 and 15 minutes first. The bot's own provider pacing (`rate_limited` in the log) does not trigger these quick retries when other providers answered, so paid calls (Google Vision, the SauceNAO quota) are not repeated; the post follows the normal 24-hour schedule instead. One queued e621 IQDB search waits for its slot (IQDB allows one search a minute) instead of failing at once. A post whose processing crashes three times is closed: it goes to review if it holds evidence or a decided source, otherwise it is recorded as skipped (`internal_error`). A failed caption edit caused by flood control or a network error is retried with backoff (1 min to 6 h); a deleted post is dropped without a notification. Manual edits cancel outstanding work for the post. Each post's caption, entities and inline keyboard are stored when it arrives, so a delayed result can still be applied after a restart; the edit keeps the post's inline keyboard. If the bot could not reach Telegram for more than about 23 hours (offline, or running without network), captions stored before that gap are not reused (Telegram may have dropped an owner's edit), and those results go to review instead. Each retry round confirms Telegram is reachable with a `getMe` call; the gap is checked at startup, when contact returns, and again right before each stored-caption edit.
 
 An edited caption retains its existing text and appends a bold source link such as **by ArtistName** or **on Fur Affinity**.
 
@@ -95,7 +95,7 @@ sequenceDiagram
     Bot->>Store: save channel ID
     Bot-->>Admin: Channel added to the monitoring list
     Admin->>Bot: /stop, /resume, /pause
-    Note over Bot: Logins, stopped channels and the pause state<br/>are kept in memory and reset on restart
+    Note over Bot: Stopped channels and the pause state<br/>are saved in attribution.sqlite3 and survive restarts
 ```
 
 ## 🧰 Tech stack
@@ -228,29 +228,33 @@ Settings are read from environment variables in [`config.py`](config.py). A `.en
 | `TELEGRAM_BOT_TOKEN` | ✅ | *(empty)* | Bot token from @BotFather. |
 | `ADMIN_ID` | ✅ | *(empty)* | Numeric Telegram user ID allowed to use commands in a private chat. |
 | `DATA_DIR` | – | `/data` | Writable directory for all runtime state. Set it to `./data` for foreground use. The systemd service uses `/var/lib/picsourcer`. |
-| `MONITORED_CHANNELS` | – | *(empty)* | Comma-separated starting list of channel IDs. Only used when `$DATA_DIR/monitored_channels.json` is missing or unreadable. |
-| `LOG_LEVEL` | – | `DEBUG` | Python logging level, in uppercase: `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
+| `MONITORED_CHANNELS` | – | *(empty)* | Comma-separated starting list of channel IDs. Only used when `$DATA_DIR/monitored_channels.json` does not exist. An empty or whitespace-only file means no channels (and channels can be added). If the file has other content that is not a JSON list, no channels are monitored, an error is logged, `/list_channels` reports it, and `/add_channel`/`/delete_channel` are refused until the file is fixed. |
+| `LOG_LEVEL` | – | `DEBUG` | Python logging level, in any letter case: `DEBUG`, `INFO`, `WARNING` (or `WARN`), `ERROR`. An unknown value falls back to `DEBUG` with a warning. |
 | `FLUFFLE_API_URL` | – | `https://api.fluffle.xyz/v1/search` | Fluffle search endpoint. |
 | `FLUFFLE_USER_AGENT` | recommended | `PicSourcer/2.0 (by uasneppy on GitHub)` | The User-Agent Fluffle requires. Use the format `appName/version (by yourName on somePlatform)`. |
-| `FLUFFLE_INCLUDE_NSFW` | – | `true` | Whether to include adult results. Only the value `true` (any letter case) turns it on. Most furry art and **all** Twitter/Bluesky results need it, because Fluffle marks every Twitter/Bluesky image as explicit. |
+| `FLUFFLE_INCLUDE_NSFW` | – | `true` | Whether to include adult results. Boolean: `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`, in any letter case. Most furry art and **all** Twitter/Bluesky results need it, because Fluffle marks every Twitter/Bluesky image as explicit. |
 | `FLUFFLE_LIMIT` | – | `32` | How many candidate results Fluffle returns. Values outside 8–32 are clamped to that range. |
 | `FLUFFLE_PLATFORMS` | – | *(empty = all)* | Comma-separated list of platforms to search. See [Supported platforms](#-supported-platforms). |
-| `FLUFFLE_ACCEPTED_MATCHES` | – | `exact,tossUp` | Fluffle confidence tiers eligible for automatic source links. Automatic artist credits from Fluffle also require `exact` and sufficient artist evidence. |
+| `FLUFFLE_ACCEPTED_MATCHES` | – | `exact,tossUp` | Fluffle confidence tiers eligible for automatic source links. Only `exact` is linked on its own; `tossUp` needs another provider's match on the same post, otherwise it goes to review. Automatic artist credits from Fluffle also require `exact` and sufficient artist evidence. |
 | `FLUFFLE_TIMEOUT` | – | `30` | Timeout in seconds for each Fluffle request. |
 | `FLUFFLE_MAX_DIMENSION` | – | `2048` | Images are shrunk to this many pixels on the longest edge before upload. |
+| `PICSOURCER_E621_METADATA` | – | on | Live e621 artist-tag lookup for e621 matches (boolean). When off, Fluffle e621 matches only get bare source links. |
+| `PICSOURCER_MAX_IMAGE_PIXELS` | – | `40000000` | Largest image (width × height) the bot downloads and decodes; larger posts are skipped. One limit for the download check, the provider upload preparation and the fingerprint/OCR decode. Range 1,000,000–178,000,000; higher values need more memory per decode. |
+| `PICSOURCER_LOG_FILE` | – | `$DATA_DIR/logs/bot.log` | Log file path; `none`, `off` or `0` logs to the console only. |
 
 <details>
 <summary><b>Settings that are set in code</b></summary>
 
 | Setting | Location | Value |
 | --- | --- | --- |
-| Max photo download size | `config.py`, `MAX_FILE_SIZE` | 5 MB |
+| Max photo download size | `config.py`, `MAX_FILE_SIZE` | 20 MB |
 | Minimum gap between Fluffle requests | `image_search.py`, `_MIN_SEARCH_INTERVAL` | 2.0 s |
 | Fluffle retries | `image_search.py`, `_query_fluffle` | 3 attempts on 429/500/503, timeouts and network errors; 2 s → 4 s backoff; other errors (e.g. 400) are not retried |
+| Longest wait for a provider's rate-limit slot | `image_search.py`, `MAX_RATE_WAIT`; `providers.py`, `PROVIDER_MAX_WAIT` | 20 s (100 s for e621 IQDB); a longer wait fails at once with `rate_limited` and no request is sent |
 | Confidence tier order | `config.py`, `MATCH_ORDER` | `exact` > `tossUp` > `alternative` > `unlikely` |
 | Platform tie-break order | `config.py`, `PLATFORM_PRIORITY` | see [Supported platforms](#-supported-platforms) |
-| e621 tags ignored as artist names | `config.py`, `META_ARTIST_TAGS` | `unknown_artist`, `anonymous_artist`, `avoid_posting`, `third-party_edit`, `sound_warning`, `epilepsy_warning`, `ai_generated`, `stable_diffusion`, `novelai` |
-| Caption length cap | `bot.py`, `apply_source` | 1,024 characters including the credit. Posts whose credit will not fit keep their original caption. |
+| e621 tags ignored as artist names | `config.py`, `META_ARTIST_TAGS` | `unknown_artist`, `anonymous_artist`, `avoid_posting`, `third-party_edit`, `sound_warning`, `epilepsy_warning`, `ai_generated`, `stable_diffusion`, `novelai`, `conditional_dnp`, `unknown_artist_signature` and others |
+| Caption length cap | `bot.py`, `apply_source` | 1,024 UTF-16 code units (Telegram's count; most emoji count as 2) including the credit. Posts whose credit will not fit keep their original caption and are listed in `/review_source`. |
 
 </details>
 
@@ -259,9 +263,9 @@ Settings are read from environment variables in [`config.py`](config.py). A `.en
 | Path | Contents |
 | --- | --- |
 | `$DATA_DIR/monitored_channels.json` | JSON list of monitored channel IDs |
-| `$DATA_DIR/edited_posts.json` | Post IDs that were already sourced or manually edited |
-| `$DATA_DIR/logs/bot.log` | Rotating log (1 MB per file, 5 backups), also printed to the console |
-| `$DATA_DIR/attribution.sqlite3` | Verified sources, artist accounts, pending reviews, and retry times |
+| `$DATA_DIR/edited_posts.json` | Legacy list of sourced or manually edited posts; imported once into `attribution.sqlite3` and no longer written |
+| `$DATA_DIR/logs/bot.log` | Rotating log (10 MB per file, 5 backups), also printed to the console |
+| `$DATA_DIR/attribution.sqlite3` | Verified sources, artist accounts, pending reviews, retry times, caption snapshots, edited posts, and the `/pause` and `/stop` state |
 
 ### Diagnostic logs
 
@@ -293,7 +297,7 @@ Use a few fresh posts to capture failures. The logs include channel and post IDs
 Use these commands in your private chat with the bot from the account configured in `ADMIN_ID`:
 
 - `/review_source [POST_ID]` lists pending reviews or shows the evidence and current image ID for a specific post.
-- `/verify_source POST_ID IMAGE_ID HTTPS_URL Artist Name` records a verified attribution for the image ID reported by `/review_source`. If a caption update fails, the choice stays pending and the command can be retried. Future reposts of that verified image can reuse the attribution.
+- `/verify_source POST_ID IMAGE_ID HTTPS_URL Artist Name` records a verified attribution for the image ID reported by `/review_source`. The reply says whether the caption was updated. A temporary Telegram failure, `/pause` or `/stop` leaves the edit queued and it is applied automatically; if the bot has no usable stored copy of the caption (for example a post queued by an older release), the caption is not changed and the reply says so. Future reposts of that verified image can reuse the attribution.
 - `/artist_account Artist Name | Alias | HTTPS_ACCOUNT_URL` registers a verified account and alias. Publication URL checks currently support X/Twitter status links and Bluesky post links under a registered account.
 - Set `PICSOURCER_REVIEW_CHAT_ID` to the same ID as `ADMIN_ID` to receive optional review notifications.
 
@@ -338,12 +342,12 @@ The bot silently ignores commands from other accounts and commands sent outside 
 | Command | What it does |
 | --- | --- |
 | `/start` | Shows a welcome message and a short list of commands. |
-| `/add_channel <channel_id>` | Checks that the ID starts with `-100` and that the bot can edit messages in the channel, then starts monitoring it. |
+| `/add_channel <channel_id>` | Checks that the ID is `-100` followed by digits and that the bot can edit messages in the channel, then starts monitoring it. |
 | `/delete_channel <channel_id>` | Removes a channel from the monitoring list. |
 | `/list_channels` | Lists monitored channels with their title, ID and status. |
 | `/stop <channel_id>` | Stops editing posts in one monitored channel. |
 | `/resume <channel_id>` | Resumes a channel stopped with `/stop`. |
-| `/pause` | Toggles processing for all channels. |
+| `/pause [on\|off]` | Pauses or resumes processing for all channels; without an argument it toggles. |
 | `/help` | Shows the command reference. |
 
 ### Typical flow
@@ -352,7 +356,7 @@ The bot silently ignores commands from other accounts and commands sent outside 
 2. **Add a channel.** Send `/add_channel -100XXXXXXXXXX`. The bot confirms once it has checked its admin rights.
 3. **Post as usual.** Publish a photo in the channel. Shortly afterwards the caption gets a source link, if Fluffle finds a confident match.
 4. **Manage channels.** Use `/list_channels` to check status, `/stop` and `/resume` for individual channels, and `/delete_channel` to remove one.
-5. **Pause everything.** Send `/pause` to stop processing in every channel, and `/pause` again to resume.
+5. **Pause everything.** Send `/pause on` (or `/pause`) to stop processing in every channel, and `/pause off` (or `/pause` again) to resume.
 
 ### Channel status icons
 
@@ -362,7 +366,7 @@ The bot silently ignores commands from other accounts and commands sent outside 
 | 🔴 | **Stopped** | The channel was stopped with `/stop`, so its posts aren't edited. |
 
 > [!NOTE]
-> The `/stop` and `/pause` states reset on restart.
+> The `/stop` and `/pause` states are saved and survive restarts.
 
 ## 🌐 Supported platforms
 
@@ -406,15 +410,15 @@ PicSourcer/
 | Symptom | Likely cause and fix |
 | --- | --- |
 | `PermissionError` or `Read-only file system` for `/data` at startup | The default `DATA_DIR` isn't writable. Set `DATA_DIR=./data` (or another writable path). |
-| Crash in `logger.py` at startup (`TypeError` or `AttributeError`) | `LOG_LEVEL` must be an uppercase level name, such as `INFO`. |
-| `/add_channel` replies *Invalid channel ID format* | Channel IDs start with `-100`. |
+| Crash in `logger.py` at startup (`TypeError` or `AttributeError`) | Older releases required an uppercase `LOG_LEVEL`. Current releases accept any case and fall back to `DEBUG` for an unknown value. |
+| `/add_channel` replies *Invalid channel ID format* | Channel IDs are `-100` followed by digits. |
 | `/add_channel` says the bot *lacks editing permissions* | Give the bot the **Edit messages of others** admin right in that channel. |
 | `/add_channel` replies *Channel not found* or *Failed to add channel* | The ID is wrong, or the bot hasn't been added to the channel as an admin. |
 | The bot stays silent in your private chat | Check that `ADMIN_ID` matches your numeric Telegram user ID and restart the bot after changing it. |
 | Photo posts never get a source | Work through this checklist:<br/>• the channel shows 🟢 in `/list_channels`<br/>• `/pause` isn't switched on<br/>• Telegram identified the attachment as a photo or image document<br/>• it was posted after the bot started<br/>• `FLUFFLE_INCLUDE_NSFW=true`<br/>• `FLUFFLE_ACCEPTED_MATCHES` isn't too strict<br/>Then set `LOG_LEVEL=DEBUG` and look in the log for `No source found for message`. |
 | Log shows `Fluffle search failed (http_400)` | Check `FLUFFLE_PLATFORMS` for typos, and for literal quotes if you use Docker's `--env-file`. |
 | Log shows `Fluffle rate-limited (429)` | The bot already retries. Make sure only one copy of the bot is running against Fluffle. |
-| A post I edited by hand never got a source | This is intended: posts edited by hand are skipped and remembered in `edited_posts.json`. |
+| A post I edited by hand never got a source | This is intended: posts edited by hand are skipped and remembered in `attribution.sqlite3`. |
 
 <details>
 <summary><b>Frequently asked questions</b></summary>
@@ -449,6 +453,15 @@ No. Fluffle only asks for an identifiable User-Agent and one request at a time, 
 - The bot uses Fluffle's `/v1/search` endpoint, which Fluffle now calls legacy and doesn't recommend for new projects.
 
 Need more help? [Open an issue](https://github.com/uasneppy/PicSourcer/issues).
+
+## 🧪 Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The suite uses fakes only: no network, no real tokens, and it ignores your `.env`, so it is safe to run next to a live bot.
 
 ## 🙏 Credits
 
